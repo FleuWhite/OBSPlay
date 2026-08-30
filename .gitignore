@@ -1,0 +1,28 @@
+# User-specific state and secrets
+config.json
+.env
+*.key
+*.pem
+.claude/
+OBSPlay (debug).bat
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+
+# Build and release output
+build/
+dist/
+release/
+installer/output/
+*.log
+*.tmp
+
+# Editors and OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
