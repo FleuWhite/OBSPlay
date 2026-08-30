@@ -1,0 +1,5 @@
+#define AppName "OBSPlay"
+#define AppVersion "0.1.0"
+#define AppVersionQuad "0.1.0.0"
+#define AppPublisher "OBSPlay Project"
+#define AppExeName "OBSPlay.exe"

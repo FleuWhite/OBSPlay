@@ -10,12 +10,16 @@ import os
 import sys
 import winreg
 
+from core import paths
+
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _VALUE_NAME = "OBSPlay"
 
 
 def _command() -> str:
     """The command Windows should run at logon."""
+    if paths.is_packaged():
+        return f'"{sys.executable}"'
     script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "obsplay.py")
     # pythonw keeps the autostart from flashing a console window at logon.
     launcher = sys.executable.replace("python.exe", "pythonw.exe")
@@ -55,3 +59,16 @@ def disable() -> bool:
 
 def set_enabled(enabled: bool) -> bool:
     return enable() if enabled else disable()
+
+
+def repair_command_if_enabled() -> bool:
+    """Move a legacy pythonw/source Run entry to the installed executable."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, _VALUE_NAME)
+    except OSError:
+        return True
+    expected = _command()
+    if str(value).strip() == expected:
+        return True
+    return enable()

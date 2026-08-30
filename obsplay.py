@@ -34,6 +34,8 @@ from core.event_bus import EventBus                              # noqa: E402
 from core.hotkeys import HotkeyManager                           # noqa: E402
 from core.obs_ws import OBSWebSocket                             # noqa: E402
 from core.tray import TrayIcon                                   # noqa: E402
+from core.version import APP_NAME, APP_VERSION, PUBLISHER         # noqa: E402
+from core.updates import ReleaseInfo, UpdateService               # noqa: E402
 from modules.app_audio.module import AppAudioModule              # noqa: E402
 from modules.gallery.module import GalleryModule                 # noqa: E402
 from modules.notifications.module import NotificationsModule     # noqa: E402
@@ -65,6 +67,19 @@ class OBSPlayApp:
         self._tray = TrayIcon()
         self._modules: list = []
         self._stopped = False
+        self._recording_active = False
+        self._pending_release: ReleaseInfo | None = None
+        self._downloaded_update = ""
+        self._manual_update_check = False
+        self._update_checking = False
+        self._download_in_progress = False
+        self._update_user_visible = False
+        self._updates = UpdateService()
+        self._updates.available.connect(self._on_update_available)
+        self._updates.up_to_date.connect(self._on_updates_current)
+        self._updates.failed.connect(self._on_update_failed)
+        self._updates.download_progress.connect(self._on_update_progress)
+        self._updates.downloaded.connect(self._on_update_downloaded)
 
     # ------------------------------------------------------------------ startup
 
@@ -98,6 +113,8 @@ class OBSPlayApp:
 
         self._bus.subscribe("obs.connected", lambda **_: self._set_tray_status("Connected"))
         self._bus.subscribe("obs.disconnected", lambda **_: self._set_tray_status("Waiting for OBS"))
+        self._bus.subscribe("obs.recording_started", lambda **_: self._set_recording_active(True))
+        self._bus.subscribe("obs.recording_stopped", lambda **_: self._set_recording_active(False))
 
         # Modules reload their settings from disk when this notices a change,
         # which is how the settings window applies edits without a restart.
@@ -107,6 +124,14 @@ class OBSPlayApp:
 
         self._ws.set_ready_callback(self._on_ws_ready)
         self._ws.start()
+
+        self._update_timer = QTimer()
+        self._update_timer.timeout.connect(lambda: self._check_for_updates(False))
+        self._update_timer.start(24 * 60 * 60 * 1000)
+        if self._updates.enabled:
+            QTimer.singleShot(15_000, lambda: self._check_for_updates(False))
+        else:
+            self._tray.set_update_action("Updates unavailable in this build", False)
 
     def _bind_action_hotkeys(self) -> None:
         """ShadowPlay-style bindings, owned by us rather than by OBS.
@@ -147,10 +172,12 @@ class OBSPlayApp:
     # ------------------------------------------------------------------ tray
 
     def _build_tray_menu(self) -> None:
+        autostart.repair_command_if_enabled()
         self._tray.set_handlers(
             on_settings=self._open_settings,
             on_open_recordings=lambda: self._ws.send_command("open_recordings"),
             on_restart_obs=self._restart_obs,
+            on_update=lambda: self._on_update_action(),
             on_toggle_autostart=autostart.set_enabled,
             on_quit=self._quit,
             autostart_enabled=autostart.is_enabled(),
@@ -161,11 +188,142 @@ class OBSPlayApp:
 
     def _open_settings(self) -> None:
         from ui.settings_window import SettingsWindow
-        SettingsWindow.show_singleton(self._config, self._ws)
+        SettingsWindow.show_singleton(
+            self._config, self._ws, on_check_updates=lambda: self._check_for_updates(True)
+        )
 
     def _restart_obs(self) -> None:
         self._set_tray_status("Restarting OBS…")
         obs_launcher.restart()
+
+    # ------------------------------------------------------------------ updates
+
+    def _set_recording_active(self, active: bool) -> None:
+        self._recording_active = active
+
+    def _update_block_reason(self) -> str:
+        if getattr(self, "_gallery", None) and self._gallery.is_busy():
+            return "A clip export is still running. Finish or cancel it before updating."
+        if self._recording_active:
+            return "OBS is recording. Stop the recording before updating OBSPlay."
+        return ""
+
+    def _check_for_updates(self, manual: bool) -> None:
+        if not self._updates.enabled:
+            if manual:
+                QMessageBox.information(
+                    None, "OBSPlay updates",
+                    "Automatic updates are not configured for this build.",
+                )
+            return
+        if self._download_in_progress:
+            if manual:
+                QMessageBox.information(
+                    None, "OBSPlay updates", "An update is already downloading."
+                )
+            return
+        if self._update_checking:
+            return
+        self._update_checking = True
+        self._manual_update_check = manual
+        self._tray.set_update_action("Checking for updates…", False)
+        self._updates.check_async()
+
+    def _on_updates_current(self) -> None:
+        self._update_checking = False
+        self._tray.set_update_action("Check for updates…", True)
+        if self._manual_update_check:
+            QMessageBox.information(
+                None, "OBSPlay updates", f"OBSPlay {APP_VERSION} is up to date."
+            )
+        self._manual_update_check = False
+
+    def _on_update_failed(self, message: str) -> None:
+        show_error = self._manual_update_check or self._update_user_visible
+        self._update_checking = False
+        self._download_in_progress = False
+        self._update_user_visible = False
+        self._tray.set_update_action("Check for updates…", True)
+        if show_error:
+            QMessageBox.warning(
+                None, "Could not check for updates",
+                f"Your current version is still safe to use.\n\n{message}",
+            )
+        else:
+            print(f"[Updates] {message}")
+        self._manual_update_check = False
+
+    def _on_update_available(self, release: ReleaseInfo) -> None:
+        self._update_checking = False
+        self._pending_release = release
+        self._tray.set_update_action(f"Install update {release.version}…", True)
+        if self._manual_update_check:
+            self._offer_update(release)
+        else:
+            self._tray.notify(
+                "OBSPlay update available",
+                f"Version {release.version} is ready. Open the tray menu to install it.",
+            )
+        self._manual_update_check = False
+
+    def _on_update_action(self) -> None:
+        if self._downloaded_update and self._pending_release:
+            self._install_downloaded_update()
+        elif self._pending_release:
+            self._offer_update(self._pending_release)
+        else:
+            self._check_for_updates(True)
+
+    def _offer_update(self, release: ReleaseInfo) -> None:
+        reason = self._update_block_reason()
+        if reason:
+            QMessageBox.information(None, "Update ready", reason)
+            return
+        notes = release.notes or "This update contains improvements and bug fixes."
+        answer = QMessageBox.question(
+            None,
+            f"Install OBSPlay {release.version}?",
+            f"{notes}\n\nOBSPlay will restart. Your settings, OBS profile and clips will be kept.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._download_in_progress = True
+        self._update_user_visible = True
+        self._tray.set_update_action(f"Downloading {release.version}: 0%", False)
+        self._updates.download_async(release)
+
+    def _on_update_progress(self, percent: int) -> None:
+        version = self._pending_release.version if self._pending_release else ""
+        self._tray.set_update_action(f"Downloading {version}: {percent}%", False)
+
+    def _on_update_downloaded(self, release: ReleaseInfo, path: str) -> None:
+        self._download_in_progress = False
+        self._update_user_visible = False
+        self._pending_release = release
+        self._downloaded_update = path
+        reason = self._update_block_reason()
+        if reason:
+            self._tray.set_update_action(f"Install update {release.version}…", True)
+            self._tray.notify("OBSPlay update downloaded", reason)
+            return
+        self._install_downloaded_update()
+
+    def _install_downloaded_update(self) -> None:
+        reason = self._update_block_reason()
+        if reason:
+            QMessageBox.information(None, "Cannot update yet", reason)
+            return
+        try:
+            self._updates.launch_installer(self._downloaded_update)
+        except Exception as exc:
+            QMessageBox.warning(None, "Could not start the update", str(exc))
+            return
+        self._tray.set_update_action("Installing update…", False)
+        # The copied updater helper is now waiting on this process handle. A
+        # clean quit releases the global mutex before Inno Setup starts.
+        QTimer.singleShot(100, self._quit)
 
     def stop(self) -> None:
         if self._stopped:
@@ -244,6 +402,7 @@ def main() -> int:
     parser.add_argument("--config", default=None, help="path to config.json")
     parser.add_argument("--setup", action="store_true", help="force the setup wizard")
     parser.add_argument("--test", action="store_true", help="fire test notifications")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {APP_VERSION}")
     args = parser.parse_args()
 
     _setup_logging()
@@ -253,7 +412,9 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    app.setApplicationName("OBSPlay")
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    app.setOrganizationName(PUBLISHER)
 
     config = Config(args.config or paths.config_path())
     bus = EventBus()
@@ -282,7 +443,7 @@ def main() -> int:
             _exit_after_cancelled_setup(wizard)
         info = wizard.result_info
         connection = {"port": info["port"], "password": info["password"]}
-        config.set("core", "setup_version", bootstrap.SETUP_VERSION)
+        config.set("core", "obs_profile_schema_version", bootstrap.SETUP_VERSION)
         if info.get("obs_path"):
             config.set("core", "obs_path", info["obs_path"])
         config.update("gallery", {"recordings_path": info["recordings_dir"]})

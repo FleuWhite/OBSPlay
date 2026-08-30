@@ -1,0 +1,60 @@
+name: Create private release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: python -m pip install -r requirements-build.txt
+
+      - name: Test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m compileall -q obsplay.py core modules ui tools tests
+          python -m unittest discover -s tests -v
+
+      - run: choco install innosetup --no-progress -y
+
+      - name: Validate release version
+        id: version
+        shell: pwsh
+        run: |
+          $version = python -c "from core.version import APP_VERSION; print(APP_VERSION)"
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match core.version $version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Build application and installer
+        shell: pwsh
+        run: .\build.ps1 -Python (Get-Command python).Source -Iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+
+      - name: Create corresponding source archive
+        shell: pwsh
+        run: git archive --format=zip --output "OBSPlay-${{ steps.version.outputs.version }}-source.zip" HEAD
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create $env:GITHUB_REF_NAME
+          installer/output/OBSPlay-Setup-${{ steps.version.outputs.version }}.exe
+          OBSPlay-${{ steps.version.outputs.version }}-source.zip
+          --generate-notes
+          --title "OBSPlay ${{ steps.version.outputs.version }}"

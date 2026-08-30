@@ -1,2 +1,4 @@
 PyQt6>=6.4.0
 websocket-client>=1.6.0
+cryptography>=44.0
+packaging>=24.0

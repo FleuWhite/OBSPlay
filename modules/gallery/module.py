@@ -447,3 +447,6 @@ class GalleryModule:
                     self._player.show_for(v)
                 return
         # not found yet — keep pending, next videos_ready will retry
+
+    def is_busy(self) -> bool:
+        return bool(self._player and self._player.is_busy())

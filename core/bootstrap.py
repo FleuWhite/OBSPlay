@@ -15,11 +15,12 @@ from __future__ import annotations
 import os
 from typing import Callable
 
-from core import obs_launcher, obs_locator, obs_setup
+from core import obs_backup, obs_launcher, obs_locator, obs_setup
+from core.version import OBS_PROFILE_SCHEMA_VERSION
 
 # Bump when setup starts producing materially different output, to re-run it
 # for users who already completed an older version.
-SETUP_VERSION = 1
+SETUP_VERSION = OBS_PROFILE_SCHEMA_VERSION
 
 MIN_OBS_VERSION = (28, 0, 0)   # first release with obs-websocket built in
 
@@ -78,7 +79,11 @@ def check_obs() -> tuple[int, int, int]:
 
 def needs_full_setup(config) -> bool:
     """True when the one-time configuration has not been applied yet."""
-    if config.get("core", "setup_version", 0) < SETUP_VERSION:
+    applied_schema = config.get(
+        "core", "obs_profile_schema_version",
+        config.get("core", "setup_version", 0),
+    )
+    if applied_schema < SETUP_VERSION:
         return True
     if not obs_setup.profile_exists():
         return True
@@ -103,37 +108,72 @@ def run_full_setup(
             progress(message)
 
     check_obs()
-
-    if obs_launcher.is_running():
+    was_running = obs_launcher.is_running()
+    if was_running:
         report("Closing OBS to apply settings…")
         if not obs_launcher.stop():
             raise SetupError(
-                "OBS did not close. Please close it manually and run OBSPlay again."
+                "OBS did not close. Please close it manually and try again."
             )
-        # Let OBS's final config flush land before we overwrite those files.
+        # Capture the state OBS has just flushed, not a potentially stale copy
+        # from while it was still running.
         obs_launcher.wait_until_stopped(2.0)
 
-    report("Enabling the OBS WebSocket server…")
-    websocket_cfg = obs_setup.enable_websocket()
+    try:
+        snapshot = obs_backup.create_snapshot()
+    except Exception as exc:
+        if was_running:
+            obs_launcher.launch(profile=None, collection=None)
+        raise SetupError(
+            "Could not create a safety backup of the current OBS settings. "
+            f"Nothing was changed.\n\n{exc}"
+        ) from exc
 
-    report("Creating the OBSPlay recording profile…")
-    profile = obs_setup.write_profile(
-        recordings_dir=recordings_dir,
-        quality=quality,
-        fps=fps,
-        replay_seconds=replay_seconds,
-    )
+    try:
+        report("Enabling the OBS WebSocket server…")
+        websocket_cfg = obs_setup.enable_websocket()
 
-    report("Configuring OBS startup behaviour…")
-    obs_setup.configure_obs_shell(select_profile=True)
+        report("Creating the OBSPlay recording profile…")
+        profile = obs_setup.write_profile(
+            recordings_dir=recordings_dir,
+            quality=quality,
+            fps=fps,
+            replay_seconds=replay_seconds,
+        )
 
-    report("Starting OBS…")
-    obs_launcher.launch(collection=obs_setup.COLLECTION_NAME)
+        report("Configuring OBS startup behaviour…")
+        obs_setup.configure_obs_shell(select_profile=True)
+
+        report("Starting OBS…")
+        process = obs_launcher.launch(collection=obs_setup.COLLECTION_NAME)
+        if process is None and not obs_launcher.is_running():
+            raise SetupError("OBS could not be started after applying its profile.")
+    except Exception as exc:
+        report("Restoring the previous OBS settings…")
+        if obs_launcher.is_running():
+            obs_launcher.stop()
+        try:
+            snapshot.restore()
+            if was_running:
+                obs_launcher.launch(profile=None, collection=None)
+        except Exception as restore_exc:
+            raise SetupError(
+                "OBS setup failed and its safety backup could not be restored "
+                f"automatically. Backup: {snapshot.directory}\n\n"
+                f"Setup error: {exc}\nRestore error: {restore_exc}"
+            ) from restore_exc
+        if isinstance(exc, SetupError):
+            raise
+        raise SetupError(
+            "OBS setup failed. The previous OBS settings were restored.\n\n"
+            f"{exc}"
+        ) from exc
 
     return {
         "port": websocket_cfg["port"],
         "password": websocket_cfg["password"],
         "profile": profile,
+        "backup": snapshot.directory,
     }
 
 

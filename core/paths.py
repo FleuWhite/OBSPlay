@@ -13,12 +13,20 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 
 APP_NAME = "OBSPlay"
 
 
 def resource_root() -> str:
-    """Directory holding bundled read-only resources."""
+    """Directory holding bundled read-only resources.
+
+    A packaged build keeps resources in PyInstaller's read-only bundle root;
+    source runs continue to resolve them from the checkout.  The distinction
+    is intentional now that OBSPlay has a supported Windows distribution.
+    """
+    if is_packaged():
+        return os.path.abspath(getattr(sys, "_MEIPASS"))
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -27,7 +35,14 @@ def resource_path(*parts: str) -> str:
 
 
 def app_dir() -> str:
+    """Directory containing the installed executable or source entry point."""
+    if is_packaged():
+        return os.path.dirname(os.path.abspath(sys.executable))
     return resource_root()
+
+
+def is_packaged() -> bool:
+    return bool(getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"))
 
 
 def user_data_dir() -> str:
@@ -54,6 +69,18 @@ def log_path() -> str:
     return os.path.join(user_data_dir(), "obsplay.log")
 
 
+def backup_dir() -> str:
+    path = os.path.join(user_data_dir(), "backups", "obs")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def update_dir() -> str:
+    path = os.path.join(user_data_dir(), "updates")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Bundled tools
 # ---------------------------------------------------------------------------
@@ -61,6 +88,8 @@ def log_path() -> str:
 def _tool(name: str) -> str | None:
     """Path to the ffmpeg binary shipped in ``vendor/bin``, or None so callers
     fall back to a PATH lookup."""
+    # Both source and packaged runs keep the executables beside their own
+    # shared libraries under vendor/bin, isolated from Qt's DLL directory.
     candidate = resource_path("vendor", "bin", name)
     return candidate if os.path.isfile(candidate) else None
 

@@ -1,10 +1,14 @@
+import copy
 import json
 import os
 import threading
 from typing import Any, Callable
 
+from core.version import CONFIG_SCHEMA_VERSION
+
 _DEFAULT_CONFIG = {
     "core": {
+        "config_schema_version": CONFIG_SCHEMA_VERSION,
         "start_with_obs": True,
         "ipc_port": 4499,
     },
@@ -48,13 +52,38 @@ _DEFAULT_CONFIG = {
 
 
 def _deep_merge(base: dict, override: dict) -> dict:
-    result = dict(base)
+    result = copy.deepcopy(base)
     for k, v in override.items():
         if k in result and isinstance(result[k], dict) and isinstance(v, dict):
             result[k] = _deep_merge(result[k], v)
         else:
-            result[k] = v
+            result[k] = copy.deepcopy(v)
     return result
+
+
+def _migrate(data: dict) -> tuple[dict, bool]:
+    """Apply explicit, forward-only migrations without resetting user choices."""
+    result = _deep_merge({}, data)
+    core = result.setdefault("core", {})
+    try:
+        current = int(core.get("config_schema_version", 0))
+    except (TypeError, ValueError):
+        current = 0
+
+    changed = False
+    if current < 1:
+        # Schema 1 formalizes the split between application settings and the
+        # independently-versioned OBS profile. Existing keys already have the
+        # right meanings, so the migration only records the boundary.
+        core["config_schema_version"] = 1
+        current = 1
+        changed = True
+
+    if current < CONFIG_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Missing config migration {current} -> {CONFIG_SCHEMA_VERSION}"
+        )
+    return result, changed
 
 
 class Config:
@@ -67,17 +96,24 @@ class Config:
         self.load()
 
     def load(self) -> None:
+        save_migration = False
         with self._lock:
             if os.path.exists(self._path):
                 try:
                     with open(self._path, "r", encoding="utf-8") as f:
                         loaded = json.load(f)
+                    if not isinstance(loaded, dict):
+                        raise ValueError("config root must be an object")
+                    loaded, save_migration = _migrate(loaded)
                     self._data = _deep_merge(_DEFAULT_CONFIG, loaded)
                     self._mtime = os.path.getmtime(self._path)
-                except Exception:
-                    self._data = dict(_DEFAULT_CONFIG)
+                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                    print(f"[Config] Could not load {self._path}: {exc}")
+                    self._data = _deep_merge(_DEFAULT_CONFIG, {})
             else:
-                self._data = dict(_DEFAULT_CONFIG)
+                self._data = _deep_merge(_DEFAULT_CONFIG, {})
+        if save_migration:
+            self.save()
 
     def get(self, section: str, key: str = None, default: Any = None) -> Any:
         with self._lock:
@@ -105,11 +141,20 @@ class Config:
             data = json.loads(json.dumps(self._data))
         try:
             os.makedirs(os.path.dirname(self._path), exist_ok=True)
-            with open(self._path, "w", encoding="utf-8") as f:
+            temporary = self._path + ".tmp"
+            with open(temporary, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary, self._path)
             self._mtime = os.path.getmtime(self._path)
         except OSError as e:
             print(f"[Config] Failed to save {self._path}: {e}")
+            try:
+                if os.path.exists(self._path + ".tmp"):
+                    os.remove(self._path + ".tmp")
+            except OSError:
+                pass
 
     def notify_watchers(self) -> None:
         """Run change watchers explicitly, after an in-process edit."""

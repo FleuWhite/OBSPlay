@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 
 from core import obs_launcher, obs_setup
 from core.config import Config
+from core.version import APP_VERSION, REPOSITORY_URL
 from ui.theme import STYLESHEET
 
 _POSITIONS = ("top-right", "top-left", "bottom-right", "bottom-left")
@@ -62,19 +63,22 @@ class SettingsWindow(QWidget):
     _instance: "SettingsWindow | None" = None
 
     @classmethod
-    def show_singleton(cls, config: Config, ws) -> "SettingsWindow":
+    def show_singleton(cls, config: Config, ws, on_check_updates=None) -> "SettingsWindow":
         if cls._instance is None:
-            cls._instance = cls(config, ws)
+            cls._instance = cls(config, ws, on_check_updates=on_check_updates)
+        elif on_check_updates is not None:
+            cls._instance._on_check_updates = on_check_updates
         window = cls._instance
         window.show()
         window.raise_()
         window.activateWindow()
         return window
 
-    def __init__(self, config: Config, ws) -> None:
+    def __init__(self, config: Config, ws, on_check_updates=None) -> None:
         super().__init__()
         self._config = config
         self._ws = ws
+        self._on_check_updates = on_check_updates
 
         self.setWindowTitle("OBSPlay Settings")
         self.setObjectName("root")
@@ -94,6 +98,7 @@ class SettingsWindow(QWidget):
         tabs.addTab(self._recording_tab(), "Recording")
         tabs.addTab(self._overlay_tab(), "Overlay")
         tabs.addTab(self._automation_tab(), "Automation")
+        tabs.addTab(self._about_tab(), "About")
         root.addWidget(tabs, 1)
 
         self._status = QLabel("")
@@ -111,6 +116,40 @@ class SettingsWindow(QWidget):
         save_button.clicked.connect(self._save)
         buttons.addWidget(save_button)
         root.addLayout(buttons)
+
+    def _about_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(12)
+
+        title = QLabel("OBSPlay")
+        title.setObjectName("title")
+        layout.addWidget(title)
+        layout.addWidget(QLabel(f"Version {APP_VERSION}"))
+
+        description = QLabel(
+            "Instant replay, recording overlay and clip gallery powered by OBS Studio."
+        )
+        description.setWordWrap(True)
+        layout.addWidget(description)
+
+        legal = QLabel(
+            'OBSPlay is free software distributed under GPLv3. '
+            f'<a href="{REPOSITORY_URL}">Source code and license</a>'
+        )
+        legal.setWordWrap(True)
+        legal.setOpenExternalLinks(True)
+        layout.addWidget(legal)
+
+        check = QPushButton("Check for updates…")
+        check.clicked.connect(self._check_updates)
+        layout.addWidget(check)
+        layout.addStretch(1)
+        return page
+
+    def _check_updates(self) -> None:
+        if self._on_check_updates:
+            self._on_check_updates()
 
     # --- Recording -----------------------------------------------------
 

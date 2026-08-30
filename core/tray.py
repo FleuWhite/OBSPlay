@@ -4,6 +4,8 @@ from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor
 from PyQt6.QtWidgets import QSystemTrayIcon, QMenu, QApplication
 from PyQt6.QtCore import Qt
 
+from core.version import APP_VERSION
+
 
 def _make_tray_icon() -> QIcon:
     size = 16
@@ -33,7 +35,7 @@ class TrayIcon(QSystemTrayIcon):
     def _build_menu(self) -> None:
         menu = QMenu()
 
-        title = menu.addAction("OBSPlay")
+        title = menu.addAction(f"OBSPlay  {APP_VERSION}")
         title.setEnabled(False)
 
         self._status_action = menu.addAction("Status: Waiting for OBS")
@@ -44,6 +46,7 @@ class TrayIcon(QSystemTrayIcon):
         self._settings_action = menu.addAction("Settings…")
         self._recordings_action = menu.addAction("Open recordings folder")
         self._restart_action = menu.addAction("Restart OBS")
+        self._update_action = menu.addAction("Check for updates…")
 
         menu.addSeparator()
 
@@ -63,6 +66,7 @@ class TrayIcon(QSystemTrayIcon):
         on_settings: Callable[[], None] | None = None,
         on_open_recordings: Callable[[], None] | None = None,
         on_restart_obs: Callable[[], None] | None = None,
+        on_update: Callable[[], None] | None = None,
         on_toggle_autostart: Callable[[bool], None] | None = None,
         on_quit: Callable[[], None] | None = None,
         autostart_enabled: bool = False,
@@ -78,6 +82,8 @@ class TrayIcon(QSystemTrayIcon):
             self._recordings_action.triggered.connect(lambda: on_open_recordings())
         if on_restart_obs:
             self._restart_action.triggered.connect(lambda: on_restart_obs())
+        if on_update:
+            self._update_action.triggered.connect(lambda: on_update())
 
         self._autostart_action.setChecked(autostart_enabled)
         if on_toggle_autostart:
@@ -94,3 +100,7 @@ class TrayIcon(QSystemTrayIcon):
 
     def notify(self, title: str, message: str) -> None:
         self.showMessage(title, message, _make_tray_icon(), 6000)
+
+    def set_update_action(self, text: str, enabled: bool = True) -> None:
+        self._update_action.setText(text)
+        self._update_action.setEnabled(enabled)

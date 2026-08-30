@@ -6,23 +6,41 @@
 приложение настраивает само.
 
 ## Точка входа — одна
-`obsplay.py`, запуск из исходников. Второй вход (`overlay.py`) и OBS-скрипт
+`obsplay.py` — единственная точка входа и для исходников, и для PyInstaller.
+Второй вход (`overlay.py`) и OBS-скрипт
 (`obsplay_settings.py`) удалены 09.08.2026 вместе с UDP-транспортом: две версии
 расходились по функциональности и правки проверялись не в том окружении, в
 котором работал пользователь.
 
-Сборки в exe **нет и не поддерживается** — PyInstaller-спек, `build.ps1` и
-каталоги `build/`/`dist/` удалены 09.08.2026 по решению владельца проекта. Кода
-с ветками `sys.frozen` в проекте больше нет; если он появится снова — это
-регресс. ffmpeg берётся из `vendor/bin/` (он там лежит и нужен при обычном
-запуске), с откатом на PATH.
+С 30.08.2026 поддерживается Windows-дистрибутив: PyInstaller onedir + per-user
+Inno Setup. В установленной версии ресурсы читаются из `_MEIPASS`, настройки —
+только из `%LOCALAPPDATA%\OBSPlay`. Внешний FFmpeg всегда изолирован в
+`vendor/bin`: нельзя позволять PyInstaller копировать его DLL в корень
+`_internal`, иначе они подменяют DLL Qt Multimedia.
 
 ```bash
 py -3.11 obsplay.py          # обычный запуск
 py -3.11 obsplay.py --setup  # заново прогнать мастер первого запуска
 py -3.11 obsplay.py --test   # выстрелить все уведомления для визуальной проверки
+.\build.ps1                  # updater-helper + приложение + Inno installer
 ```
 В PATH `python` = 3.14 без PyQt6 — всегда `py -3.11`.
+
+## Дистрибутив и обновления
+
+- Версия и publisher живут только в `core/version.py`; перед сборкой
+  `tools/sync_release_metadata.py` генерирует Inno/PE metadata.
+- `obsplay.spec` собирает onedir, `updater.spec` — отдельный onefile helper.
+  Helper копируется в writable update-dir, ждёт выхода родителя, запускает Inno
+  и после успеха стартует новую версию. Нельзя запускать Inno прямо из OBSPlay:
+  его `AppMutex` проверяется раньше, чем процесс успевает закрыться.
+- Update manifest подписан Ed25519 и дополнительно фиксирует HTTPS URL, размер и
+  SHA-256. Закрытый GitHub repo не годится как анонимный feed для друзей; feed
+  включается только после появления публичного distribution endpoint.
+- Приватный signing key никогда не коммитится. Загрузка его в GitHub Actions
+  Secrets требует отдельного явного разрешения владельца.
+- Inno перед upgrade очищает только `{app}\_internal` и основной EXE. Данные,
+  OBS-профиль, бэкапы и клипы лежат вне `{app}` и uninstall их не удаляет.
 
 ## Архитектура связи с OBS (websocket, не UDP)
 `core/obs_ws.py` — клиент obs-websocket v5, встроенного в OBS 28+. Один
@@ -44,6 +62,9 @@ core/
   obs_locator.py            # поиск установленного OBS
   obs_launcher.py           # запуск/перезапуск OBS
   config.py                 # config.json + poll каждые 2 с
+  version.py                # единая версия, publisher, update feed/key
+  updates.py                # signed feed, download, updater hand-off
+  obs_backup.py             # transactional snapshot/restore OBS config
   event_bus.py              # синхронная шина событий
   hotkeys.py                # глобальные хоткеи через RegisterHotKey
   single_instance.py        # именованный мьютекс
@@ -144,7 +165,14 @@ Instant Replay выключается **в два шага** (`_Row.arm_confirm`
   Instant Replay, не менять на press.
 
 ## Тесты
-Автотестов в репозитории нет; проверка — offscreen-скрипты:
+Unit-тесты лежат в `tests/` и покрывают миграцию/атомарность настроек,
+snapshot/restore OBS и криптографический контракт update feed:
+
+```bash
+py -3.11 -m unittest discover -s tests -v
+```
+
+Для UI по-прежнему используются offscreen-проверки:
 ```python
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, r"D:\projects\OBSPlay")
