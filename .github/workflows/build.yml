@@ -13,11 +13,11 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           lfs: true
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -46,7 +46,7 @@ jobs:
         shell: pwsh
         run: .\build.ps1 -Python (Get-Command python).Source -Iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: OBSPlay-Setup-${{ steps.version.outputs.version }}
           path: installer/output/OBSPlay-Setup-${{ steps.version.outputs.version }}.exe
