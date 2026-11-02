@@ -198,6 +198,10 @@ def ensure_running(progress: ProgressFn | None = None) -> dict:
 
     if not obs_launcher.is_running():
         report("Starting OBS…")
+        try:
+            obs_setup.undo_tray_start()
+        except Exception:
+            pass  # cosmetic only; never block OBS from starting over it
         # Open OBS on whatever the user last had selected.  Forcing --profile
         # and --collection here would undo a hand-picked profile on every
         # launch — exactly the fight this module's docstring promises to avoid,

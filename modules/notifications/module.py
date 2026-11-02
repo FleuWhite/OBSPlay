@@ -14,7 +14,19 @@ from modules.notifications.notification import NotificationStack, _LONG_DURATION
 
 class _Bridge(QObject):
     """Lives in the Qt main thread; signal emission is thread-safe."""
-    show = pyqtSignal(str, bool, str)  # event, long_duration, label
+    show = pyqtSignal(str, bool, str, str)  # event, long_duration, title, detail
+
+
+def _file_detail(path: str) -> str:
+    """'name.mp4 · 412 MB' — the size is skipped if the file already moved."""
+    if not path:
+        return ""
+    name = os.path.basename(path)
+    try:
+        from modules.gallery.scanner import fmt_size
+        return f"{name} · {fmt_size(os.path.getsize(path))}"
+    except OSError:
+        return name
 
 
 class NotificationsModule:
@@ -67,9 +79,8 @@ class NotificationsModule:
         def _on_compress_done(**kw):
             if not kw.get("ok", True):
                 return  # don't notify on failure
-            fname = kw.get("filename", "")
-            label = f"Saved: {fname}" if fname else "Compression complete"
-            self._bridge.show.emit("gallery.compress_done", False, label)
+            self._bridge.show.emit("gallery.compress_done", False, "",
+                                   kw.get("filename", ""))
         self._bus.subscribe("gallery.compress_done", _on_compress_done)
         self._subscriptions.append(("gallery.compress_done", _on_compress_done))
 
@@ -77,17 +88,15 @@ class NotificationsModule:
         def _on_trim_done(**kw):
             if not kw.get("ok", True):
                 return
-            fname = kw.get("filename", "")
-            label = f"Saved: {fname}" if fname else "Trim complete"
-            self._bridge.show.emit("gallery.trim_done", False, label)
+            self._bridge.show.emit("gallery.trim_done", False, "",
+                                   kw.get("filename", ""))
         self._bus.subscribe("gallery.trim_done", _on_trim_done)
         self._subscriptions.append(("gallery.trim_done", _on_trim_done))
 
         # Frame grabbed from the player
         def _on_frame_saved(**kw):
-            fname = kw.get("filename", "")
-            self._bridge.show.emit("gallery.frame_saved", False,
-                                   f"Frame saved: {fname}" if fname else "Frame saved")
+            self._bridge.show.emit("gallery.frame_saved", False, "",
+                                   kw.get("filename", ""))
         self._bus.subscribe("gallery.frame_saved", _on_frame_saved)
         self._subscriptions.append(("gallery.frame_saved", _on_frame_saved))
 
@@ -98,19 +107,37 @@ class NotificationsModule:
             self._bus.unsubscribe(event, handler)
         self._subscriptions.clear()
 
+    def show_test(self) -> None:
+        """A sample "Replay saved" toast for the settings window.
+
+        Goes straight to the stack instead of through the bus, so nothing
+        else (gallery, smart folders) mistakes it for a real save.
+        """
+        self._bridge.show.emit("obs.replay_buffer_saved", False, "",
+                               "Test notification · this is where clips are announced")
+        cfg = self._config.get("notifications")
+        if cfg.get("sound_enabled", True):
+            self._play_sound(cfg.get("sound_file", "assets/notify.wav"))
+
     def _make_handler(self, event: str):
         def handler(**kwargs):
             long = event in _LONG_DURATION_EVENTS
-            label = ""
+            label, sub = "", ""
             if event == "obs.aac_switched":
                 exe = kwargs.get("exe", "")
                 name = exe.rsplit(".", 1)[0] if "." in exe else exe
                 label = f"App audio: {name}" if name else "App audio changed"
+                sub = "Follows the focused app"
             elif event == "obs.file_organized":
                 game = kwargs.get("game", "")
                 label = f"Saved to {game}" if game else "File organized"
+                sub = os.path.basename(kwargs.get("dest", "") or kwargs.get("path", "") or "")
+            elif event in ("obs.replay_buffer_saved", "obs.recording_stopped"):
+                sub = _file_detail(kwargs.get("path", ""))
+            elif event == "obs.disconnected":
+                sub = "Reconnecting…"
             # Thread-safe: emit signal, slot runs on Qt main thread
-            self._bridge.show.emit(event, long, label)
+            self._bridge.show.emit(event, long, label, sub)
 
             cfg = self._config.get("notifications")
             if cfg.get("sound_enabled", True) and event in ("obs.replay_buffer_saved", "obs.recording_stopped"):
@@ -118,9 +145,9 @@ class NotificationsModule:
 
         return handler
 
-    def _on_show(self, event: str, long: bool, label: str) -> None:
+    def _on_show(self, event: str, long: bool, label: str, sub: str) -> None:
         if self._stack:
-            self._stack.show_notification(event, long, label=label)
+            self._stack.show_notification(event, long, label=label, sub=sub)
 
     def _play_sound(self, path: str) -> None:
         if not os.path.isabs(path):

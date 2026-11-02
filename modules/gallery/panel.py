@@ -6,42 +6,86 @@ Folder filter + sort order via dropdowns. Grid wraps into rows automatically.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import subprocess
+import time
 from typing import Callable
 
 from PyQt6.QtCore import (
-    Qt, QEvent, QPoint, QPropertyAnimation, QEasingCurve, QTimer, QRectF,
-    pyqtSignal,
+    Qt, QEvent, QObject, QPoint, QEasingCurve, QTimer, QRectF,
+    QRect, QSize, pyqtSignal,
 )
+from PyQt6 import sip
 from PyQt6.QtGui import (
+    QFontMetrics,
     QPainter, QColor, QBrush, QPen, QPainterPath, QPixmap,
-    QFont, QPalette,
+    QFont, QPalette, QRegion,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMenu, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QSizePolicy,
+    QApplication, QComboBox, QFileDialog, QGraphicsEffect, QGraphicsOpacityEffect,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QScrollArea,
+    QVBoxLayout, QWidget,
 )
 
+import threading
+
+from core import fileops
 from modules.gallery import scanner as _scanner
+from modules.gallery import stars as _stars
 from modules.gallery import thumbnailer as _thumbnailer
 from modules.gallery.dnd import drag_threshold, start_video_drag
+from ui import anim, glyphs, tokens as T, zoom
+from ui.backdrop import Backdrop as _Backdrop
 
-_BG      = QColor(38, 38, 38)
-_C_SEP   = QColor(255, 255, 255, 20)
-_F       = "font-family: 'Segoe UI', sans-serif;"
-_WIDTH   = 500
-_ANIM_MS = 250
-_THUMB_W = 140
-_THUMB_H = 78
-_LABEL_H = 22
-_THUMB_GAP = 6
+_BG      = QColor(T.SIDEBAR)
+_C_SEP   = QColor(255, 255, 255, 18)
+_F       = "font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;"
+_WIDTH   = 580
+_ANIM_MS = 300
+_PAD     = 24
+_THUMB_W = 169
+_THUMB_H = 96
+_LABEL_H = 44
+_THUMB_GAP = 12
 _COLS    = 3
+_THUMB_R = 12
+
+# Motion — the mockup's cubic-bezier(.16,1,.3,1) is close to OutQuart
+_EASE          = QEasingCurve.Type.OutQuart
+_LIFT          = 3        # hover lift of the thumbnail; reserved as top padding
+_HOVER_MS      = 300
+_ENTER_MS      = 600      # tile entrance: translateY(12) scale(.97) + fade
+_ENTER_DY      = 12
+_ENTER_ROW_MS  = 70       # rows follow each other…
+_ENTER_COL_MS  = 35       # …and tiles within a row ripple left to right
+_ENTER_CAP     = 60       # safety cap; in practice: every tile on screen
+_RISE_MS       = 700      # filter block / empty state: translateY(14) + fade
+_PULSE_S       = 1.8      # keyboard focus ring breathing period
+_BULK_DY       = 24
 
 # Hover preview
 _HOVER_DELAY_MS = 400
 _SCRUB_COUNT    = 8
 _SCRUB_STEP_MS  = 450
+
+# Hover motion from the mockup: the eight segment bars along the top of the
+# thumb light up one after another (seg, 3.6 s cycle, steps: each bar is
+# grey for the first 12 % of its own cycle, lime after) and a soft light band
+# sweeps across (sweep, 1.4 s linear, translateX -120 % -> 480 % of a band
+# 20 % of the thumb wide).  One panel timer drives the hovered tile.
+_SEG_COUNT   = 8
+_SEG_CYCLE_S = 3.6
+_SEG_STEP_S  = 0.45
+_SEG_DARK    = 0.12
+_SWEEP_S     = 1.4
+_SWEEP_W     = 0.20
+
+# Chip value of the "Starred" filter — not a folder name a game could have.
+_STARRED = "<starred>"   # < > cannot appear in a Windows folder name
+_COMPRESS_PRESET = "balanced"
+_RING_WARN = 0.75             # storage ring turns amber from 75 % of the quota
 
 _GWL_EXSTYLE       = -20
 _WS_EX_LAYERED     = 0x00080000
@@ -55,7 +99,7 @@ _SORT_MODES = (
     ("Newest",   "date"),
     ("Largest",  "size"),
     ("Longest",  "duration"),
-    ("Name A-Z", "name"),
+    ("A–Z",      "name"),
 )
 
 
@@ -226,75 +270,27 @@ def _draw_image_glyph(p: QPainter, rect: QRectF, alpha: int = 225,
 def _draw_chip(p: QPainter, x: float, y: float, text: str,
                align_right: float | None = None) -> None:
     """Dark pill with small text. align_right pins the right edge instead."""
+    p.setFont(T.font(11, QFont.Weight.Medium, mono=True))
     fm = p.fontMetrics()
     tw = fm.horizontalAdvance(text)
     th = fm.height()
-    w  = tw + 8
+    w  = tw + 12
     if align_right is not None:
         x = align_right - w
-    p.setBrush(QBrush(QColor(0, 0, 0, 160)))
+    p.setBrush(QBrush(QColor(0, 0, 0, 168)))
     p.setPen(Qt.PenStyle.NoPen)
-    p.drawRoundedRect(QRectF(x, y, w, th + 2), 3, 3)
-    p.setPen(QPen(QColor(255, 255, 255, 230)))
+    p.drawRoundedRect(QRectF(x, y, w, th + 2), 5, 5)
+    p.setPen(QPen(T.qc(T.TEXT)))
     p.drawText(QRectF(x, y, w, th + 2), Qt.AlignmentFlag.AlignCenter, text)
 
 
-class _Backdrop(QWidget):
-    """Full-screen click-catcher so clicks outside the gallery panel close it.
-
-    alpha=1 keeps the window non-zero (hit-testable) but visually invisible.
-    WS_EX_TRANSPARENT is toggled at runtime via set_passthrough() so external
-    drag operations can hit-test through to real drop targets.
-    """
-
-    def __init__(self, on_click) -> None:
-        super().__init__(None)
-        self._on_click = on_click
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setCursor(Qt.CursorShape.ArrowCursor)
-
-    def show_on(self, geometry) -> None:
-        self.setGeometry(geometry)
-        self.show()
-        try:
-            hwnd = int(self.winId())
-            u = ctypes.windll.user32
-            ex = u.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-            ex |= _WS_EX_LAYERED | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE
-            ex &= ~_WS_EX_TRANSPARENT
-            u.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex)
-        except Exception:
-            pass
-
-    def set_passthrough(self, on: bool) -> None:
-        if not self.isVisible():
-            return
-        try:
-            hwnd = int(self.winId())
-            u = ctypes.windll.user32
-            ex = u.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-            if on:
-                ex |= _WS_EX_TRANSPARENT
-            else:
-                ex &= ~_WS_EX_TRANSPARENT
-            u.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex)
-        except Exception:
-            pass
-
-    def paintEvent(self, _) -> None:
-        p = QPainter(self)
-        p.fillRect(self.rect(), QColor(0, 0, 0, 1))
-        p.end()
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._on_click()
+def _short_size(size_bytes: float) -> str:
+    """Compact size as the mockup prints it: 871 MB, 3.1 MB, 1.2 GB, 41 GB."""
+    mb = max(0.0, float(size_bytes)) / (1024 * 1024)
+    if mb >= 1000:
+        gb = mb / 1024
+        return f"{gb:.0f} GB" if gb >= 10 else f"{gb:.1f} GB"
+    return f"{mb:.1f} MB" if mb < 10 else f"{mb:.0f} MB"
 
 
 def _solid_bg(widget: QWidget, color: QColor = _BG) -> None:
@@ -303,6 +299,70 @@ def _solid_bg(widget: QWidget, color: QColor = _BG) -> None:
     pal.setColor(QPalette.ColorRole.Window, color)
     pal.setColor(QPalette.ColorRole.Base,   color)
     widget.setPalette(pal)
+
+
+# ──────────────────────────────── motion helpers ────────────────────────────
+
+class _PopEffect(QGraphicsEffect):
+    """Scale + opacity for a laid-out widget tree (the sheet's card): the
+    live content is drawn scaled about its centre.  Lives only for the length
+    of the pop and is removed again — effects render the subtree offscreen."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._scale = 1.0
+        self._opacity = 1.0
+
+    def set_state(self, scale: float, opacity: float) -> None:
+        self._scale, self._opacity = scale, opacity
+        self.update()
+
+    def draw(self, p: QPainter) -> None:
+        pm, off = self.sourcePixmap(Qt.CoordinateSystem.LogicalCoordinates)
+        if pm.isNull():
+            return
+        size = pm.deviceIndependentSize()
+        cx, cy = off.x() + size.width() / 2, off.y() + size.height() / 2
+        p.save()
+        p.setOpacity(p.opacity() * max(0.0, min(1.0, self._opacity)))
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.translate(cx, cy)
+        p.scale(self._scale, self._scale)
+        p.translate(-cx, -cy)
+        p.drawPixmap(off, pm)
+        p.restore()
+
+
+class _FadeGhost(QWidget):
+    """A snapshot that fades out in place of a widget that is already gone —
+    the real widget hides at once, so focus and input handling are exactly
+    what they were without the fade."""
+
+    def __init__(self, host: QWidget, pm: QPixmap, geo: QRect, ms: int) -> None:
+        super().__init__(host)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._pm = pm
+        self._o = 1.0
+        self.setGeometry(geo)
+        self.show()
+        self.raise_()
+        anim.tween(ms, self._step, QEasingCurve.Type.OutCubic, self.deleteLater)
+
+    def _step(self, p: float) -> None:
+        self._o = 1.0 - p
+        self.update()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setOpacity(self._o)
+        p.drawPixmap(0, 0, self._pm)
+        p.end()
+
+
+def _settle(handle) -> None:
+    if handle is not None:
+        handle.stop()
 
 
 # ─────────────────────────── in-window modal sheet ──────────────────────────
@@ -327,12 +387,18 @@ class _ModalSheet(QWidget):
         self._on_accept = on_accept
         self._closed    = False
         self._suspended = False
+        self._dim       = 1.0          # backdrop opacity, animated on present
+        self._pop       = None
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self._card = QWidget(self)
-        _solid_bg(self._card, QColor(48, 48, 48))
+        self._card.setObjectName("sheet")
+        self._card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self._card.setStyleSheet(
+            f"QWidget#sheet {{ background: {T.SURFACE_2}; border: 1px solid rgba(255,255,255,30);"
+            " border-radius: 16px; }")
         lay = QVBoxLayout(self._card)
-        lay.setContentsMargins(18, 16, 18, 14)
+        lay.setContentsMargins(20, 18, 20, 16)
         lay.setSpacing(10)
 
         t = QLabel(title)
@@ -360,7 +426,7 @@ class _ModalSheet(QWidget):
                     border-radius: 5px; padding: 0 8px;
                     color: rgba(255,255,255,225); font-size: 12px; {_F}
                 }}
-                QLineEdit:focus {{ border-color: rgba(76,175,80,150); }}
+                QLineEdit:focus {{ border-color: rgba(198,244,50,150); }}
             """)
             self._edit.textChanged.connect(self._revalidate)
             self._edit.returnPressed.connect(self._accept)
@@ -379,14 +445,14 @@ class _ModalSheet(QWidget):
         row.addStretch()
 
         cancel = QPushButton("Cancel")
-        cancel.setFixedHeight(28)
+        cancel.setFixedHeight(36)
         cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel.setStyleSheet(f"""
             QPushButton {{
                 background: rgba(255,255,255,10);
                 border: 1px solid rgba(255,255,255,22);
-                border-radius: 4px; color: rgba(255,255,255,170);
-                font-size: 12px; padding: 0 14px; {_F}
+                border-radius: 10px; color: rgba(255,255,255,190);
+                font-size: 13px; padding: 0 16px; {_F}
             }}
             QPushButton:hover {{ background: rgba(255,255,255,22);
                                  color: rgba(255,255,255,230); }}
@@ -394,20 +460,23 @@ class _ModalSheet(QWidget):
         cancel.clicked.connect(self.dismiss)
         row.addWidget(cancel)
 
-        accent = "244,90,80" if danger else "76,175,80"
+        if danger:
+            ok_css = ("background: rgba(255,92,64,46); border: 1px solid rgba(255,92,64,110);"
+                      f" color: {T.CORAL_TEXT};")
+            hover_css = "background: rgba(255,92,64,80);"
+        else:
+            ok_css = f"background: {T.LIME}; border: none; color: {T.ON_LIME};"
+            hover_css = f"background: {T.LIME_HOVER};"
         self._ok = QPushButton(ok_text)
-        self._ok.setFixedHeight(28)
+        self._ok.setFixedHeight(36)
         self._ok.setCursor(Qt.CursorShape.PointingHandCursor)
         self._ok.setStyleSheet(f"""
             QPushButton {{
-                background: rgba({accent},150);
-                border: 1px solid rgba({accent},70);
-                border-radius: 4px; color: rgba(255,255,255,235);
-                font-size: 12px; font-weight: 600; padding: 0 14px; {_F}
+                {ok_css}
+                border-radius: 10px; font-size: 13px; font-weight: 600; padding: 0 16px; {_F}
             }}
-            QPushButton:hover {{ background: rgba({accent},215); }}
-            QPushButton:disabled {{ background: rgba({accent},55);
-                                    color: rgba(255,255,255,80); }}
+            QPushButton:hover {{ {hover_css} }}
+            QPushButton:disabled {{ background: rgba(255,255,255,14); color: rgba(255,255,255,80); }}
         """)
         self._ok.clicked.connect(self._accept)
         row.addWidget(self._ok)
@@ -427,6 +496,10 @@ class _ModalSheet(QWidget):
         self._suspended = True
         self._host.installEventFilter(self)
         self._sync_geometry()
+        self._dim = 0.0
+        eff = _PopEffect(self._card)
+        eff.set_state(0.96, 0.0)
+        self._card.setGraphicsEffect(eff)
         self.show()
         self.raise_()
         if self._edit is not None:
@@ -434,6 +507,32 @@ class _ModalSheet(QWidget):
             self._edit.selectAll()
         else:
             self.setFocus()
+        self._pop = anim.tween(250, self._pop_step, _EASE, self._pop_done)
+
+    def _pop_step(self, p: float) -> None:
+        self._dim = p
+        eff = self._card.graphicsEffect()
+        if isinstance(eff, _PopEffect):
+            eff.set_state(anim.lerp(0.96, 1.0, p), p)
+        self.update()
+
+    def _pop_done(self) -> None:
+        self._dim = 1.0
+        self._card.setGraphicsEffect(None)
+        self.update()
+
+    def _fade_out(self) -> None:
+        """Leave a fading snapshot behind; the sheet itself goes right away."""
+        host = self._host
+        if host is None or sip.isdeleted(host) or not self.isVisible() or not host.isVisible():
+            return
+        dpr = self.devicePixelRatioF()
+        pm = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        # No DrawWindowBackground: the dim must stay translucent.
+        self.render(pm, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+        _FadeGhost(host, pm, self.geometry(), 140)
 
     def dismiss(self) -> None:
         if self._closed:
@@ -445,6 +544,12 @@ class _ModalSheet(QWidget):
             pass
         if getattr(self._host, "_active_sheet", None) is self:
             self._host._active_sheet = None
+        if self._pop is not None:
+            self._pop.stop()
+        try:
+            self._fade_out()
+        except RuntimeError:
+            pass
         self.hide()
         if self._suspended:
             self._suspended = False
@@ -522,7 +627,7 @@ class _ModalSheet(QWidget):
 
     def paintEvent(self, _) -> None:
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(0, 0, 0, 150))
+        p.fillRect(self.rect(), QColor(0, 0, 0, round(150 * self._dim)))
         p.end()
 
 
@@ -574,6 +679,62 @@ def confirm_delete(widget: QWidget, video: dict,
         on_accept = _accept,
     )
     sheet.present()
+
+
+def confirm_delete_many(widget: QWidget, videos: list[dict],
+                        on_changed: Callable | None = None, on_done=None,
+                        title: str | None = None, message: str | None = None,
+                        ok_text: str | None = None) -> _ModalSheet | None:
+    """One confirmation for a whole selection; each file goes to the Recycle
+    Bin on its own, so one locked file does not keep the rest.
+
+    title / message / ok_text override the wording (the storage card's
+    clean-up review); with an override even a single file gets this sheet."""
+    videos = [v for v in videos if not v.get("pending")]
+    if not videos:
+        return None
+    custom = title is not None or message is not None or ok_text is not None
+    if len(videos) == 1 and not custom:
+        confirm_delete(widget, videos[0], on_changed)
+        if on_done:
+            on_done()
+        return None
+    names = [v.get("filename") or os.path.basename(v.get("path", "")) for v in videos]
+    listed = "\n".join(names[:3]) + (f"\n…and {len(names) - 3} more" if len(names) > 3 else "")
+    total = sum(int(v.get("size_bytes") or 0) for v in videos)
+
+    def _accept(_text):
+        failed: list[str] = []
+        for v in list(videos):
+            if on_changed:
+                err = on_changed("releasing", v, None)
+                if err:
+                    failed.append(f"{os.path.basename(v.get('path', ''))}: {err}")
+                    continue
+            ok, err = move_to_trash(v.get("path", ""))
+            if not ok:
+                failed.append(f"{os.path.basename(v.get('path', ''))}: {err}")
+                continue
+            videos.remove(v)
+            if on_changed:
+                on_changed("deleted", v, None)
+        if on_done:
+            on_done()
+        if failed:
+            return f"Could not delete {len(failed)}: " + failed[0]
+        return None
+
+    sheet = _ModalSheet(
+        widget.window(),
+        title   = title or f"Delete {len(videos)} files?",
+        message = (message if message is not None else
+                   f"{listed}\n\n{_scanner.fmt_size(total)} will be moved to the Recycle Bin."),
+        ok_text = ok_text or f"Delete {len(videos)}",
+        danger  = True,
+        on_accept = _accept,
+    )
+    sheet.present()
+    return sheet
 
 
 def prompt_rename(widget: QWidget, video: dict,
@@ -658,24 +819,70 @@ def show_tile_context_menu(widget: QWidget, video: dict, global_pos: QPoint,
 
 # ──────────────────────────────── thumbnail ─────────────────────────────────
 
+def _draw_preview_selection(p: QPainter, rect: QRectF) -> None:
+    """Keep the open clip visible against both light and dark thumbnails."""
+    p.save()
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    border = rect.adjusted(2, 2, -2, -2)
+    p.setPen(QPen(QColor(0, 0, 0, 190), 4))
+    p.drawRoundedRect(border, 4, 4)
+    p.setPen(QPen(QColor(255, 255, 255, 240), 2))
+    p.drawRoundedRect(border, 4, 4)
+
+    # A persistent play badge distinguishes selection from the hover outline.
+    badge = QRectF(rect.right() - 24, rect.top() + 6, 18, 18)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(255, 255, 255, 240))
+    p.drawRoundedRect(badge, 4, 4)
+    glyph = QPainterPath()
+    glyph.moveTo(badge.left() + 7, badge.top() + 5)
+    glyph.lineTo(badge.left() + 13, badge.top() + 9)
+    glyph.lineTo(badge.left() + 7, badge.top() + 13)
+    glyph.closeSubpath()
+    p.fillPath(glyph, QColor(22, 22, 22))
+    p.restore()
+
+
 class _ThumbCard(QWidget):
     # ffmpeg scrub frames arrive on a worker thread — bounce them onto Qt's.
     frames_arrived = pyqtSignal(str, object)
 
     def __init__(self, video: dict, on_play: Callable,
-                 on_changed: Callable | None = None) -> None:
+                 on_changed: Callable | None = None,
+                 on_select: Callable | None = None,
+                 stars: "_stars.StarStore | None" = None,
+                 on_hover: Callable | None = None) -> None:
         super().__init__()
-        self.setFixedSize(_THUMB_W, _THUMB_H + _LABEL_H)
+        # _LIFT px of headroom on top: the thumbnail rests there and rises
+        # into it on hover, so the lift never clips.
+        self.setFixedSize(_THUMB_W, _LIFT + _THUMB_H + _LABEL_H)
+        self._on_select  = on_select   # (card, "toggle" | "range") -> None
+        self._stars      = stars       # looked up at paint time, not stored per dict
+        self._on_hover   = on_hover    # (card, bool) -> panel drives the seg/sweep clock
+        self._hover_t0   = 0.0
+        self._seg_t      = 0.0
+        self._checked    = False       # part of the multi-selection
+        self._focused    = False       # keyboard focus ring
+        self._selecting  = False       # panel has a selection: show every circle
+        self._press_mods = Qt.KeyboardModifier.NoModifier
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         _solid_bg(self)
         self._video        = video
         self._on_play      = on_play
         self._on_changed   = on_changed
         self._hovered      = False
+        self._selected     = False
         self._compressing  = False
         self._compress_pct = -1
         self._press_pos: QPoint | None = None
         self._drag_started = False
+
+        # Eased state for painting (ui/anim.Hover — repaint while moving)
+        self._hov   = anim.Hover(self, _HOVER_MS, _EASE)       # lift + outline
+        self._circ  = anim.Hover(self, 200)                    # selection circle
+        self._chk   = anim.Hover(self, 300, _EASE)             # check badge pop
+        self._enter = 1.0          # entrance progress, driven by the panel
+        self._state_seen = False
 
         self._tw = _THUMB_W
         self._th = _THUMB_H
@@ -711,6 +918,12 @@ class _ThumbCard(QWidget):
             self._request_path = ""
         self.update()
 
+    def set_selected(self, selected: bool) -> None:
+        if self._selected != selected:
+            self._selected = selected
+            self.setAccessibleDescription("Open in preview" if selected else "")
+            self.update()
+
     def set_compress(self, active: bool, pct: int) -> None:
         self._compressing  = active
         self._compress_pct = pct
@@ -722,8 +935,43 @@ class _ThumbCard(QWidget):
 
     def resizeEvent(self, _) -> None:
         self._tw = max(1, self.width())
-        self._th = max(1, self.height() - _LABEL_H)
+        self._th = max(1, self.height() - _LABEL_H - _LIFT)
         self._invalidate_scaled()
+
+    # ── motion ───────────────────────────────────────────────────────────────
+
+    def set_enter(self, e: float) -> None:
+        if e != self._enter:
+            self._enter = e
+            self.update()
+
+    def _thumb_y(self) -> float:
+        """Top of the thumbnail: resting at _LIFT, lifted to 0 on hover."""
+        return _LIFT * (1.0 - self._hov.v)
+
+    def _set_hover(self, on: bool) -> None:
+        if on and not self._hovered:
+            self._hover_t0 = time.perf_counter()
+        self._hovered = on
+        self._hov.to(1.0 if on else 0.0)
+        self._sync_circle(False)
+        if self._on_hover is not None:
+            try:
+                self._on_hover(self, on)
+            except RuntimeError:
+                pass
+
+    def is_starred(self) -> bool:
+        if self._stars is None or self._is_pending():
+            return False
+        return self._stars.is_starred((self._video or {}).get("path", ""))
+
+    def _sync_circle(self, instant: bool) -> None:
+        show = 1.0 if (self._hovered or self._selecting or self._checked) else 0.0
+        if instant:
+            self._circ.set(show)
+        else:
+            self._circ.to(show)
 
     def _kind(self) -> str:
         # The synthetic export tile has no "kind" — default it.
@@ -804,19 +1052,43 @@ class _ThumbCard(QWidget):
     # ── mouse ────────────────────────────────────────────────────────────────
 
     def enterEvent(self, _) -> None:
-        self._hovered = True
+        self._set_hover(True)
         if self._previewable():
+            _thumbnailer.prefetch_poster(self._video.get("path", ""))
             self._hover_timer.start()
         self.update()
 
     def leaveEvent(self, _) -> None:
-        self._hovered = False
+        self._set_hover(False)
         self._end_preview()
         self.update()
+
+    def set_selection_state(self, checked: bool, focused: bool, selecting: bool) -> None:
+        first, self._state_seen = not self._state_seen, True
+        if (checked, focused, selecting) != (self._checked, self._focused, self._selecting):
+            was_checked = self._checked
+            self._checked, self._focused, self._selecting = checked, focused, selecting
+            # Fresh tiles and tiles nobody can see take the new state at once
+            # (Ctrl+A on 260 clips must not start 260 tweens).
+            instant = first or self.visibleRegion().isEmpty()
+            if checked != was_checked:
+                if instant:
+                    self._chk.set(1.0 if checked else 0.0)
+                elif checked:
+                    self._chk.set(0.0)
+                    self._chk.to(1.0, 300)
+                else:
+                    self._chk.to(0.0, 200)
+            self._sync_circle(instant)
+            self.update()
+
+    def _circle_rect(self) -> QRectF:
+        return QRectF(6, 6 + self._thumb_y(), 30, 30)
 
     def mousePressEvent(self, e) -> None:
         if e.button() == Qt.MouseButton.LeftButton:
             self._press_pos = e.position().toPoint()
+            self._press_mods = e.modifiers()
             self._drag_started = False
 
     def mouseMoveEvent(self, e) -> None:
@@ -837,7 +1109,7 @@ class _ThumbCard(QWidget):
         finally:
             if setter:
                 setter(False)
-        self._hovered = False
+        self._set_hover(False)
         self._end_preview()
         self.update()
 
@@ -845,16 +1117,37 @@ class _ThumbCard(QWidget):
         if e.button() != Qt.MouseButton.LeftButton:
             return
         was_click = (self._press_pos is not None) and not self._drag_started
-        self._press_pos = None
-        if was_click and self._on_play and self._video:
-            self._on_play(self._video)
+        press, self._press_pos = self._press_pos, None
+        if not (was_click and self._video):
+            return
+        mods = self._press_mods
+        if self._on_select and not self._is_pending():
+            if mods & Qt.KeyboardModifier.ShiftModifier:
+                self._on_select(self, "range")
+                return
+            if (mods & Qt.KeyboardModifier.ControlModifier or self._selecting
+                    or self._circle_rect().contains(press.toPointF())):
+                self._on_select(self, "toggle")
+                return
+        if self._on_play:
+            self._open()
+
+    def _open(self) -> None:
+        if self._is_pending():
+            return
+        zoom.remember_origin(
+            self, self._video.get("path", ""),
+            # where the thumbnail is drawn right now: lifted when hovered,
+            # resting _LIFT px lower otherwise (Enter key, fly-back on close)
+            lambda w: QRect(w.mapToGlobal(QPoint(0, round(w._thumb_y()))), QSize(w._tw, w._th)))
+        self._on_play(self._video)
 
     def contextMenuEvent(self, e) -> None:
         if not self._video or self._is_pending():
             e.ignore()
             return
         self._end_preview()
-        self._hovered = False
+        self._set_hover(False)
         self.update()
         show_tile_context_menu(self, self._video, e.globalPos(),
                                on_open=self._on_play,
@@ -875,15 +1168,48 @@ class _ThumbCard(QWidget):
             self._scaled_key = key
         return self._scaled
 
+    def _meta(self) -> str:
+        v = self._video or {}
+        if self._is_pending():
+            return ""
+        parts = []
+        if v.get("game"):
+            parts.append(v["game"])
+        dt = v.get("mtime_dt")
+        if dt is not None:
+            parts.append(dt.strftime("%b %d · %H:%M").replace(" 0", " "))
+        size_b = v.get("size_bytes") or 0
+        if size_b and not parts:
+            parts.append(_scanner.fmt_size(size_b))
+        return "  ·  ".join(parts)
+
     def paintEvent(self, _) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
+        # Entrance: translateY(12px) scale(.97) + fade, painted rather than
+        # moved, so geometry (hit-testing, arrow-key neighbours) never shifts.
+        if self._enter < 1.0:
+            e = max(0.0, self._enter)
+            if e <= 0.0:
+                p.end()
+                return
+            p.setOpacity(e)
+            cx, cy = self.width() / 2, self.height() / 2
+            sc = 0.97 + 0.03 * e
+            p.translate(cx, cy + _ENTER_DY * (1.0 - e))
+            p.scale(sc, sc)
+            p.translate(-cx, -cy)
+
         tw, th = self._tw, self._th
         r_thumb = QRectF(0, 0, tw, th)
         clip = QPainterPath()
-        clip.addRoundedRect(r_thumb, 4, 4)
+        clip.addRoundedRect(r_thumb, _THUMB_R, _THUMB_R)
         is_image = self._kind() == "image"
+
+        # Everything on the thumbnail rides the hover lift.
+        p.save()
+        p.translate(0, self._thumb_y())
 
         src = self._preview_frame() or self._video.get("pixmap")
         if isinstance(src, QPixmap) and not src.isNull():
@@ -894,57 +1220,156 @@ class _ThumbCard(QWidget):
             p.drawPixmap(-sx, -sy, scaled)
             p.setClipping(False)
         else:
-            p.fillPath(clip, QColor(22, 22, 22))
+            p.fillPath(clip, QColor(26, 30, 36))
             if is_image:
                 gw, gh = 30.0, 24.0
                 _draw_image_glyph(p, QRectF((tw - gw) / 2, (th - gh) / 2, gw, gh),
                                   alpha=70, width=1.4)
 
-        font = QFont("Segoe UI", 8)
-        font.setWeight(QFont.Weight.Medium)
-        p.setFont(font)
+        hv = self._hov.v
+        # Hover sweep: a soft light band crossing the thumb (under the chips)
+        if hv > 0.01 and self._hovered and not self._is_pending():
+            t = time.perf_counter() - self._hover_t0
+            bw = tw * _SWEEP_W
+            x = (-1.2 + 6.0 * ((t % _SWEEP_S) / _SWEEP_S)) * bw
+            p.save()
+            p.setClipPath(clip)
+            p.fillRect(QRectF(x, 0, bw, th), T.white(round(26 * min(1.0, hv))))
+            p.restore()
 
-        # Top-left: duration for clips, a photo badge for saved frames.
+        # Bottom-left: duration for clips, a photo badge for saved frames.
+        # Bottom-right: file size.  A pending export has neither yet.
+        chip_y = th - 26
         if is_image:
-            p.setBrush(QBrush(QColor(0, 0, 0, 160)))
+            p.setBrush(QBrush(QColor(0, 0, 0, 168)))
             p.setPen(Qt.PenStyle.NoPen)
-            p.drawRoundedRect(QRectF(4, 4, 24, 18), 3, 3)
-            _draw_image_glyph(p, QRectF(8, 8, 16, 10))
-        else:
+            p.drawRoundedRect(QRectF(8, chip_y, 26, 19), 5, 5)
+            _draw_image_glyph(p, QRectF(13, chip_y + 4, 16, 11))
+        elif not self._is_pending():
             dur = self._video.get("duration_str", "")
             if dur:
-                _draw_chip(p, 4, 4, dur)
-
-        # Bottom-right: file size — opposite corner so it never fights the
-        # duration chip.  A pending export has no meaningful size yet.
+                _draw_chip(p, 8, chip_y, dur)
         if not self._is_pending():
             size_b = self._video.get("size_bytes") or 0
             if size_b > 0:
-                fm = p.fontMetrics()
-                _draw_chip(p, 0, th - fm.height() - 6,
-                           _scanner.fmt_size(size_b), align_right=tw - 4)
+                _draw_chip(p, 0, chip_y, _scanner.fmt_size(size_b), align_right=tw - 8)
 
-        if self._hovered:
+        # Hover segments: eight bars along the top light up lime one after
+        # another (the mockup's seg keyframes); they fade with the hover.
+        if hv > 0.01 and self._previewable():
+            if self._hovered:
+                self._seg_t = time.perf_counter() - self._hover_t0
+            t = self._seg_t          # frozen while the bars fade out
+            n = _SEG_COUNT
+            seg_w = (tw - 16 - 3 * (n - 1)) / n
+            p.save()
+            p.setOpacity(p.opacity() * min(1.0, hv))
+            p.setPen(Qt.PenStyle.NoPen)
+            for i in range(n):
+                local = t - i * _SEG_STEP_S
+                lit = local >= 0 and (local % _SEG_CYCLE_S) >= _SEG_DARK * _SEG_CYCLE_S
+                p.setBrush(T.qc(T.LIME) if lit else T.white(64))
+                p.drawRoundedRect(QRectF(8 + i * (seg_w + 3), 8, seg_w, 3), 1.5, 1.5)
+            p.restore()
+
+        # Starred: amber star, top right (16 px at 9 / 9) — left of the
+        # play badge when this clip is the one open in the player.
+        if self.is_starred():
+            sx = tw - 9 - 16 - (24 if self._selected else 0)
+            star = QRectF(sx, 9, 16, 16)
+            glyphs.draw(p, "star", star.translated(0, 1), QColor(0, 0, 0, 110))
+            glyphs.draw(p, "star", star, T.qc(T.AMBER))
+
+        if hv > 0.01 and not self._selected and not self._compressing and not self._checked:
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(QColor(255, 255, 255, 90), 1.5))
-            p.drawRoundedRect(r_thumb.adjusted(1, 1, -1, -1), 4, 4)
+            p.setPen(QPen(T.white(round(110 * hv)), 1.5))
+            p.drawRoundedRect(r_thumb.adjusted(0.75, 0.75, -0.75, -0.75), _THUMB_R, _THUMB_R)
 
         # Compress progress arc overlay
         if self._compressing:
             from modules.quick_menu.menu import _draw_compress_arc
-            _draw_compress_arc(p, tw, th, self._compress_pct)
+            _draw_compress_arc(p, tw, th, self._compress_pct, _THUMB_R)
+            p.setPen(QPen(T.qc(T.LIME, 90), 1, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(r_thumb.adjusted(0.5, 0.5, -0.5, -0.5), _THUMB_R, _THUMB_R)
 
+        if self._selected:
+            _draw_preview_selection(p, r_thumb)
+
+        # Multi-selection: lime ring + circle; keyboard focus: breathing ring
+        kv = self._chk.v
+        if kv > 0.01:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(T.qc(T.LIME, round(255 * min(1.0, kv))), 2.5))
+            p.drawRoundedRect(r_thumb.adjusted(1.25, 1.25, -1.25, -1.25), _THUMB_R, _THUMB_R)
+        if self._focused:
+            self._paint_focus(p, r_thumb, clip)
+        cv = self._circ.v
+        if self._on_select and not self._is_pending() and (cv > 0.01 or kv > 0.01):
+            c = QRectF(6, 6, 30, 30).center()     # painter is already lifted
+            ring_a = cv * (1.0 - kv)
+            if ring_a > 0.01:
+                p.setBrush(QColor(0, 0, 0, round(110 * ring_a)))
+                p.setPen(QPen(QColor(255, 255, 255, round(220 * ring_a)), 2))
+                p.drawEllipse(c, 10, 10)
+            if kv > 0.01:
+                # The check badge pops: scale .4 -> 1 with the same curve
+                p.save()
+                p.setOpacity(p.opacity() * min(1.0, kv))
+                sc = 0.4 + 0.6 * kv
+                p.translate(c)
+                p.scale(sc, sc)
+                p.translate(-c)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(T.qc(T.LIME))
+                p.drawEllipse(c, 11, 11)
+                glyphs.draw(p, "check", QRectF(c.x() - 7, c.y() - 7, 14, 14),
+                            T.qc(T.ON_LIME), 3.2)
+                p.restore()
+        p.restore()
+
+        # Caption: name, then where/when — fixed, the lift leaves it alone
+        cap_y = _LIFT + th
         fname = self._video.get("filename", "")
+        if self._is_pending():
+            fname = "Exporting…"
         if fname:
-            p.setPen(QPen(QColor(255, 255, 255, 110)))
-            f2 = QFont("Segoe UI", 9)
-            p.setFont(f2)
-            elided = p.fontMetrics().elidedText(
-                fname, Qt.TextElideMode.ElideRight, tw)
-            p.drawText(QRectF(0, th + 3, tw, 18),
-                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                       elided)
+            p.setFont(T.font(12.5, QFont.Weight.Medium))
+            p.setPen(T.qc(T.TEXT if not self._is_pending() else T.TEXT_DIM))
+            stem = os.path.splitext(fname)[0] if not self._is_pending() else fname
+            elided = p.fontMetrics().elidedText(stem, Qt.TextElideMode.ElideRight, tw)
+            p.drawText(QRectF(0, cap_y + 8, tw, 18),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+        meta = self._meta()
+        if meta:
+            p.setFont(T.font(11.5))
+            p.setPen(T.qc(T.TEXT_FAINT))
+            elided = p.fontMetrics().elidedText(meta, Qt.TextElideMode.ElideRight, tw)
+            p.drawText(QRectF(0, cap_y + 26, tw, 16),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
         p.end()
+
+    def _paint_focus(self, p: QPainter, r_thumb: QRectF, clip: QPainterPath) -> None:
+        """2 px lime ring with a glow breathing 6 -> 9 px and fading
+        (focusPulse, 1.8 s ease-in-out).  The glow is kept on the thumbnail:
+        the tile has no room outside it.  The panel's pulse timer repaints
+        the focused tile while the ring is on screen."""
+        ph = 0.5 - 0.5 * math.cos(2 * math.pi * ((time.perf_counter() % _PULSE_S) / _PULSE_S))
+        spread = 6.0 + 3.0 * ph
+        alpha = 0.18 + (0.05 - 0.18) * ph
+        ring = r_thumb.adjusted(4, 4, -4, -4)
+        rad = _THUMB_R - 3
+        p.save()
+        p.setClipPath(clip)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(T.qc(T.LIME, round(255 * alpha)), 2 * spread - 2))
+        p.drawRoundedRect(ring, rad, rad)
+        p.restore()
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 160), 4))
+        p.drawRoundedRect(ring, rad, rad)
+        p.setPen(QPen(T.qc(T.LIME), 2))
+        p.drawRoundedRect(ring, rad, rad)
 
 
 class _TileGroup(QWidget):
@@ -952,22 +1377,30 @@ class _TileGroup(QWidget):
     list is sorted by something other than date)."""
 
     def __init__(self, label: str, videos: list[dict], on_play: Callable,
-                 on_changed: Callable | None = None) -> None:
+                 on_changed: Callable | None = None,
+                 on_select: Callable | None = None,
+                 stars: "_stars.StarStore | None" = None,
+                 on_hover: Callable | None = None) -> None:
         super().__init__()
         _solid_bg(self)
         self._cards: list[_ThumbCard] = []
         self._on_play    = on_play
         self._on_changed = on_changed
+        self._on_select  = on_select
+        self._stars      = stars
+        self._on_hover   = on_hover
 
+        # Tiles carry _LIFT px of hover headroom on top; take it back out of
+        # the spacing so the resting rhythm is unchanged.
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 6, 16, 8)
-        lay.setSpacing(8)
+        lay.setContentsMargins(_PAD, 10 if label else 10 - _LIFT, _PAD, 10)
+        lay.setSpacing(12 - _LIFT)
 
         if label:
             hdr = QLabel(label)
             hdr.setStyleSheet(
-                f"color: rgba(255,255,255,120); font-size: 10px; font-weight: 700; "
-                f"letter-spacing: 1px; background: transparent; {_F}")
+                f"color: {T.TEXT_FAINT}; letter-spacing: 1px; background: transparent; "
+                f"{T.css_font(11, 700)}")
             lay.addWidget(hdr)
 
         self._grid_widget = QWidget()
@@ -975,7 +1408,7 @@ class _TileGroup(QWidget):
         self._grid_lay = QGridLayout(self._grid_widget)
         self._grid_lay.setContentsMargins(0, 0, 0, 0)
         self._grid_lay.setHorizontalSpacing(_THUMB_GAP)
-        self._grid_lay.setVerticalSpacing(_THUMB_GAP)
+        self._grid_lay.setVerticalSpacing(16 - _LIFT)
         self._grid_lay.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         lay.addWidget(self._grid_widget)
@@ -991,7 +1424,8 @@ class _TileGroup(QWidget):
             if item.widget():
                 item.widget().setParent(None)
         for i, v in enumerate(videos):
-            c = _ThumbCard(v, self._on_play, self._on_changed)
+            c = _ThumbCard(v, self._on_play, self._on_changed, self._on_select,
+                           self._stars, self._on_hover)
             self._cards.append(c)
             self._grid_lay.addWidget(c, i // _COLS, i % _COLS)
 
@@ -1000,6 +1434,14 @@ class _TileGroup(QWidget):
             v = path_map.get(c._video["path"])
             if v:
                 c.set_video(v)
+
+    def set_preview_path(self, path: str | None) -> None:
+        norm = os.path.normcase(os.path.normpath(path)) if path else None
+        for c in self._cards:
+            video = c._video
+            vp = os.path.normcase(os.path.normpath(video.get("path", "") or ""))
+            c.set_selected(bool(norm and norm == vp and not video.get("pending")
+                                and video.get("kind", "video") == "video"))
 
     def set_compress(self, path: str | None, pct: int) -> None:
         norm = os.path.normcase(os.path.normpath(path)) if path else None
@@ -1016,20 +1458,320 @@ class _TileGroup(QWidget):
 _MonthGroup = _TileGroup
 
 
+class _GlyphButton(QPushButton):
+    """44 px icon-only header button."""
+
+    def __init__(self, glyph: str, label: str) -> None:
+        super().__init__()
+        self._glyph = glyph
+        self.setFixedSize(44, 44)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(label)
+        self.setToolTip(label)
+        self.setFlat(True)
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        hot = self.underMouse()
+        if hot:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(T.white(34 if self.isDown() else 22))
+            p.drawRoundedRect(QRectF(self.rect()), 12, 12)
+        glyphs.draw(p, self._glyph, QRectF(13, 13, 18, 18),
+                    T.qc(T.TEXT if hot else T.TEXT_DIM), 2.0)
+        p.end()
+
+
+class _BarIcon(QPushButton):
+    """38 px icon-only button of the bulk bar (the clear ✕)."""
+
+    def __init__(self, glyph: str, label: str) -> None:
+        super().__init__()
+        self._glyph = glyph
+        self.setObjectName("x")
+        self.setFixedSize(38, 38)
+        self.setAccessibleName(label)
+        self.setFlat(True)
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        hot = self.underMouse()
+        if hot:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(T.white(34 if self.isDown() else 26))
+            p.drawRoundedRect(QRectF(self.rect()), 10, 10)
+        glyphs.draw(p, self._glyph, QRectF(11, 11, 16, 16),
+                    T.qc(T.TEXT if hot else T.TEXT_DIM), 2.0)
+        p.end()
+
+
+class _BulkBar(QWidget):
+    """Floating toolbar for the multi-selection, docked to the panel bottom:
+    "N selected · size", Star, Compress, Move to…, Delete, clear (mockup)."""
+
+    def __init__(self, host: QWidget, on_star, on_compress, on_move,
+                 on_delete, on_clear) -> None:
+        super().__init__(host)
+        self.setObjectName("bulk")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setStyleSheet(
+            f"QWidget#bulk {{ background: {T.SURFACE_2}; border: 1px solid rgba(255,255,255,31);"
+            " border-radius: 16px; }"
+            " QPushButton { min-height: 38px; max-height: 38px; padding: 0 12px; border: none;"
+            f" border-radius: 10px; background: rgba(255,255,255,15); color: {T.TEXT}; {T.css_font(12.5)} }}"
+            " QPushButton:hover { background: rgba(255,255,255,26); }"
+            " QPushButton:disabled { color: rgba(255,255,255,80); background: rgba(255,255,255,8); }"
+            f" QPushButton#danger {{ background: {T.rgba(T.CORAL, 0.16)};"
+            f" color: {T.CORAL_TEXT}; font-weight: 500; }}"
+            f" QPushButton#danger:hover {{ background: {T.rgba(T.CORAL, 0.29)}; }}"
+            " QPushButton#x { background: transparent; padding: 0; }")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 8, 8, 8)
+        lay.setSpacing(8)
+        self._lbl = QLabel("")
+        self._lbl.setTextFormat(Qt.TextFormat.RichText)
+        self._lbl.setStyleSheet(f"color: {T.TEXT}; background: transparent; {T.css_font(13, 600)}")
+        lay.addWidget(self._lbl)
+        lay.addSpacing(6)
+        self.btn_star     = QPushButton("Star")
+        self.btn_compress = QPushButton("Compress")
+        self.btn_move     = QPushButton("Move to\u2026")
+        self.btn_delete   = QPushButton("Delete")
+        self.btn_delete.setObjectName("danger")
+        self.btn_clear    = _BarIcon("close", "Clear selection")
+        self.btn_clear.setToolTip("Clear selection (Esc)")
+        self.btn_star.setToolTip("Star (S)")
+        self.btn_compress.setToolTip("Compress with the Balanced preset")
+        self.btn_delete.setToolTip("Move to the Recycle Bin (Del)")
+        for b, fn in ((self.btn_star, on_star), (self.btn_compress, on_compress),
+                      (self.btn_move, on_move), (self.btn_delete, on_delete),
+                      (self.btn_clear, on_clear)):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.clicked.connect(fn)
+            lay.addWidget(b)
+        self.hide()
+        self._anim = None
+        self._shown = False         # target state; the bar may still be fading
+
+    def set_summary(self, count: int, size_bytes: int, all_starred: bool = False,
+                    can_compress: bool = True) -> None:
+        self._lbl.setText(
+            f"{count} selected <span style='color:{T.TEXT_DIM}; font-weight:400; "
+            f"font-family:\"{T.mono_family()}\";'>"
+            f"· {_short_size(size_bytes)}</span>")
+        self.btn_star.setText("Unstar" if all_starred else "Star")
+        self.btn_compress.setEnabled(can_compress)
+        self.adjustSize()
+
+    def _target(self) -> tuple[int, int]:
+        host = self.parentWidget()
+        x = (host.width() - self.width()) // 2
+        # sit above the 46 px keyboard-hint footer
+        return x, host.height() - self.height() - 46 - 14
+
+    def _animating(self) -> bool:
+        return self._anim is not None and self._anim.is_running()
+
+    def _transition(self, show: bool) -> None:
+        """barUp: slide 24 px + fade in (.45 s); the reverse, quicker, out.
+        Re-targeting mid-flight continues from the current offset/opacity."""
+        _settle(self._anim)
+        was_visible = self.isVisible()
+        eff = self.graphicsEffect()
+        if not isinstance(eff, QGraphicsOpacityEffect):
+            eff = QGraphicsOpacityEffect(self)
+            eff.setOpacity(1.0 if (was_visible and not show) else 0.0)
+            self.setGraphicsEffect(eff)
+        x, y = self._target()
+        off0 = float(self.y() - y) if was_visible else float(_BULK_DY)
+        off1 = 0.0 if show else float(_BULK_DY)
+        o0, o1 = eff.opacity(), (1.0 if show else 0.0)
+        if not was_visible:
+            self.move(x, y + round(off0))
+            self.show()
+        self.raise_()
+
+        def step(p: float) -> None:
+            tx, ty = self._target()
+            eff.setOpacity(anim.lerp(o0, o1, p))
+            self.move(tx, round(ty + anim.lerp(off0, off1, p)))
+
+        def done() -> None:
+            self.setGraphicsEffect(None)
+            if not show:
+                self.hide()
+        self._anim = anim.tween(450 if show else 220, step,
+                                _EASE if show else QEasingCurve.Type.InCubic, done)
+
+    def place(self, show: bool) -> None:
+        self.resize(self.sizeHint())
+        if show:
+            if not self._shown:
+                self._shown = True
+                self._transition(True)
+            else:
+                if not self._animating():
+                    self.move(*self._target())
+                self.raise_()
+        elif self._shown:
+            self._shown = False
+            self._transition(False)
+
+
+class _SearchGlyph(QWidget):
+    """Magnifier painted inside the search field's left padding."""
+
+    def __init__(self, field: QLineEdit) -> None:
+        super().__init__(field)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setGeometry(14, 14, 16, 16)
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        glyphs.draw(p, "search", QRectF(0, 0, 16, 16), T.qc(T.TEXT_DIM), 2.0)
+        p.end()
+
+
+class _Keycap(QLabel):
+    """The "/" hint at the right end of the search field (mono 11 px, 1 px
+    hairline, radius 5).  Hidden while there is text: the clear button takes
+    that spot."""
+
+    def __init__(self, field: QLineEdit, text: str = "/") -> None:
+        super().__init__(text, field)
+        self._field = field
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setStyleSheet(
+            f"color: {T.TEXT_DIM}; background: transparent; padding: 1px 6px;"
+            f" border: 1px solid rgba(255,255,255,31); border-radius: 5px; {T.css_font(11, mono=True)}")
+        self.adjustSize()
+        field.textChanged.connect(lambda t: self.setVisible(not t))
+        field.installEventFilter(self)
+        self._place()
+
+    def _place(self) -> None:
+        f = self._field
+        self.move(f.width() - self.width() - 14, (f.height() - self.height()) // 2)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._field and event.type() == QEvent.Type.Resize:
+            self._place()
+        return False
+
+
+class _StorageRing(QWidget):
+    """36 px quota ring: track + arc for used / quota (amber from 75 %)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(36, 36)
+        self._frac = 0.0
+        self._warn = False
+
+    def set_state(self, frac: float, warn: bool) -> None:
+        self._frac, self._warn = max(0.0, min(1.0, frac)), warn
+        self.update()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(4, 4, 28, 28)                     # r = 14, stroke 4
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(T.white(26), 4))
+        p.drawEllipse(r)
+        if self._frac > 0.001:
+            col = T.qc(T.AMBER) if self._warn else T.qc(T.NEUTRAL_FILL)
+            p.setPen(QPen(col, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(r, 90 * 16, -round(360 * 16 * self._frac))
+        p.end()
+
+
+class _StorageCard(QWidget):
+    """Quota card under the chips: ring, "NN% of your Q GB quota", what a
+    clean-up could free, and a Review button.  Shown only when a quota is
+    set (gallery.quota_gb > 0).  It never deletes anything by itself —
+    Review opens a confirmation sheet."""
+
+    def __init__(self, on_review) -> None:
+        super().__init__()
+        self.setObjectName("storage")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(14)
+        self.ring = _StorageRing()
+        lay.addWidget(self.ring, 0, Qt.AlignmentFlag.AlignVCenter)
+        col = QVBoxLayout()
+        col.setSpacing(3)
+        self.title = QLabel("")
+        self.title.setStyleSheet(f"color: {T.TEXT}; background: transparent; border: none; {T.css_font(13, 600)}")
+        self.sub = QLabel("")
+        self.sub.setWordWrap(True)
+        self.sub.setStyleSheet(f"color: {T.TEXT_DIM}; background: transparent; border: none; {T.css_font(12)}")
+        col.addWidget(self.title)
+        col.addWidget(self.sub)
+        lay.addLayout(col, 1)
+        self.review = QPushButton("Review")
+        self.review.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.review.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.review.setStyleSheet(
+            "QPushButton { min-height: 36px; max-height: 36px; padding: 0 14px; border-radius: 10px;"
+            " border: 1px solid rgba(255,255,255,36); background: rgba(255,255,255,13);"
+            f" color: {T.TEXT}; {T.css_font(12.5, 500)} }}"
+            " QPushButton:hover { background: rgba(255,255,255,26); }")
+        self.review.clicked.connect(on_review)
+        lay.addWidget(self.review, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._warn = None
+        self.set_warn(False)
+
+    def set_warn(self, warn: bool) -> None:
+        if warn == self._warn:
+            return
+        self._warn = warn
+        if warn:      # rgba(255,181,61,.07) / .18 — the mockup's amber card
+            css = (f"background: {T.rgba(T.AMBER, 0.07)};"
+                   f" border: 1px solid {T.rgba(T.AMBER, 0.18)};")
+        else:
+            css = "background: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,20);"
+        self.setStyleSheet(f"QWidget#storage {{ {css} border-radius: 14px; }}")
+
+
+class _MoveBridge(QObject):
+    """Results of the "Move to…" worker thread, delivered on the Qt thread."""
+    moved    = pyqtSignal(object, str, str)    # video, new path ("" = failed), message
+    finished = pyqtSignal()
+
+
+def _quota_label(gb: float) -> str:
+    return f"{gb:g} GB" if gb < 1024 else f"{gb / 1024:.3g} TB"
+
+
 class GalleryPanel(QWidget):
     def __init__(self, monitor: int = 0, on_close=None, on_play=None,
-                 on_changed=None) -> None:
+                 on_changed=None, stars: "_stars.StarStore | None" = None,
+                 on_compress=None) -> None:
         super().__init__(None)
         self._monitor        = monitor
         self._on_close       = on_close  or (lambda: None)
         self._on_play        = on_play   or (lambda v: None)
         self._on_changed     = on_changed or (lambda action, v, new_path: None)
+        self._on_compress    = on_compress     # (video) -> None: queue one compress
+        # In-memory when nobody passes the persistent store (offscreen checks)
+        self._stars          = stars if stars is not None else _stars.StarStore(None)
+        self._quota_gb:     float = 0.0
+        self._cleanup_days: int   = 30
+        self._moving = False
+        self._move_failed: list[str] = []
         self._visible_target  = False
-        self._anim: QPropertyAnimation | None = None
+        self._anim = None
         self._all_videos:    list[dict] = []
         self._active_folder: str = "All"
         self._sort_mode:     str = "date"
         self._groups:        list[_TileGroup] = []
+        self._preview_path: str | None = None
         self._compress_path: str | None = None
         self._compress_pct:  int = -1
         self._drag_active:   bool = False
@@ -1039,10 +1781,31 @@ class GalleryPanel(QWidget):
         self._companions:    list = []   # keep panel alive when focused
         self._linked_companions: list = []  # also closed when panel closes
         self._backdrop = _Backdrop(self._on_backdrop_click)
+        # Multi-selection and keyboard focus, both keyed by file path so they
+        # survive the grid being rebuilt by a rescan or a sort change.
+        self._sel: set[str] = set()
+        self._focus_path: str | None = None
+        self._anchor_path: str | None = None
+        self._kb_focus = False          # show the focus ring only after a key
 
         self._focus_poll = QTimer(self)
         self._focus_poll.setInterval(150)
         self._focus_poll.timeout.connect(self._poll_focus)
+
+        # Motion: tile entrance, open rise, focus-ring pulse.  All of it stops
+        # when the panel hides (hideEvent); the pulse runs only while a
+        # keyboard focus ring is actually on screen.
+        self._enter_anim = None
+        self._enter_gen = 0
+        self._rise_anim = None
+        self._focus_card = None
+        self._pulse = anim.precise_timer(self)
+        self._pulse.timeout.connect(self._pulse_tick)
+        # Tile hover motion (segment bars + sweep): one clock, only while a
+        # tile is hovered and the panel is on screen.
+        self._hover_card = None
+        self._motion = anim.precise_timer(self)
+        self._motion.timeout.connect(self._motion_tick)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -1050,8 +1813,15 @@ class GalleryPanel(QWidget):
             | Qt.WindowType.Tool
         )
         self.setFixedWidth(_WIDTH)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         _solid_bg(self)
         self._build_ui()
+        self._bulk = _BulkBar(self, self._star_selection, self._compress_selection,
+                              self._move_selection, self._delete_selection,
+                              self._clear_selection)
+        self._move_bridge = _MoveBridge(self)
+        self._move_bridge.moved.connect(self._on_file_moved)
+        self._move_bridge.finished.connect(self._on_move_finished)
 
     def _get_screen(self):
         screens = QApplication.screens()
@@ -1065,40 +1835,6 @@ class GalleryPanel(QWidget):
         hidden = QPoint(g.x() + g.width(),           g.y())
         return shown, hidden, g.height()
 
-    def _combo_style(self) -> str:
-        return f"""
-            QComboBox {{
-                background: rgba(255,255,255,10);
-                border: 1px solid rgba(255,255,255,28);
-                border-radius: 6px;
-                color: rgba(255,255,255,185);
-                font-size: 12px;
-                padding: 0px 28px 0px 10px;
-                min-width: 80px;
-                {_F}
-            }}
-            QComboBox:hover {{ border-color: rgba(255,255,255,55); }}
-            QComboBox::drop-down {{ border: none; width: 24px; }}
-            QComboBox::down-arrow {{
-                image: none;
-                border-left: 4px solid transparent;
-                border-right: 4px solid transparent;
-                border-top: 5px solid rgba(255,255,255,150);
-                width: 0; height: 0;
-                margin-right: 8px;
-            }}
-            QComboBox QAbstractItemView {{
-                background: rgb(50, 50, 50);
-                border: 1px solid rgba(255,255,255,28);
-                color: rgba(255,255,255,185);
-                selection-background-color: rgba(255,255,255,20);
-                selection-color: rgba(255,255,255,220);
-                font-size: 12px;
-                outline: 0;
-                {_F}
-            }}
-        """
-
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1106,80 +1842,99 @@ class GalleryPanel(QWidget):
 
         # ── Header ──────────────────────────────────────────────────
         hdr = QWidget()
-        hdr.setFixedHeight(56)
+        hdr.setFixedHeight(76)
         _solid_bg(hdr)
         hl = QHBoxLayout(hdr)
-        hl.setContentsMargins(12, 0, 12, 0)
+        hl.setContentsMargins(12, 0, 16, 0)
+        hl.setSpacing(8)
 
-        back = QPushButton("←")
-        back.setFixedSize(32, 32)
-        back.setCursor(Qt.CursorShape.PointingHandCursor)
-        back.setStyleSheet(f"""
-            QPushButton {{ background: transparent; border: none;
-                           color: rgba(255,255,255,160); font-size: 18px; {_F} }}
-            QPushButton:hover {{ color: rgba(255,255,255,255); }}
-        """)
+        back = _GlyphButton("back", "Back to quick menu")
         back.clicked.connect(self.hide_panel)
-
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title_col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         title = QLabel("Gallery")
-        title.setStyleSheet(
-            f"color: rgba(255,255,255,220); font-size: 15px; font-weight: 600; "
-            f"background: transparent; {_F}")
-
-        close = QPushButton("✕")
-        close.setFixedSize(32, 32)
-        close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.setStyleSheet(f"""
-            QPushButton {{ background: transparent; border: none;
-                           color: rgba(255,255,255,100); font-size: 12px; {_F} }}
-            QPushButton:hover {{ color: rgba(255,255,255,220);
-                                 background: rgba(255,255,255,18); border-radius: 4px; }}
-        """)
+        title.setStyleSheet(f"color: {T.TEXT}; background: transparent; {T.css_font(17, 600)}")
+        self._count_lbl = QLabel("")
+        self._count_lbl.setStyleSheet(
+            f"color: {T.TEXT_DIM}; background: transparent; {T.css_font(12, mono=True)}")
+        title_col.addWidget(title)
+        title_col.addWidget(self._count_lbl)
+        close = _GlyphButton("close", "Close")
         close.clicked.connect(self.hide_panel)
 
         hl.addWidget(back)
-        hl.addSpacing(4)
-        hl.addWidget(title)
-        hl.addStretch()
+        hl.addLayout(title_col, 1)
         hl.addWidget(close)
         root.addWidget(hdr)
 
-        # Divider
-        div = QWidget()
-        div.setFixedHeight(1)
-        _solid_bg(div, QColor(255, 255, 255, 20))
-        root.addWidget(div)
-
-        # ── Folder filter + sort order ───────────────────────────────
+        # ── Search, game chips, sort ────────────────────────────────
         self._filter_bar = QWidget()
         _solid_bg(self._filter_bar)
-        self._filter_bar.setFixedHeight(48)
-        fl = QHBoxLayout(self._filter_bar)
-        fl.setContentsMargins(16, 10, 16, 10)
-        fl.setSpacing(8)
+        fl = QVBoxLayout(self._filter_bar)
+        fl.setContentsMargins(_PAD, 0, _PAD, 14)
+        fl.setSpacing(12)
 
-        self._folder_combo = QComboBox()
-        self._folder_combo.setFixedHeight(28)
-        self._folder_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self._folder_combo.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._folder_combo.setStyleSheet(self._combo_style())
-        self._folder_combo.currentTextChanged.connect(self._on_folder_changed)
-        fl.addWidget(self._folder_combo)
+        self._search = QLineEdit()
+        self._search.setPlaceholderText("Search by name or game")
+        self._search.setAccessibleName("Search clips")
+        self._search.setClearButtonEnabled(True)
+        self._search.setFixedHeight(44)
+        self._search.setStyleSheet(
+            "QLineEdit { background: rgba(255,255,255,13); border: 1px solid rgba(255,255,255,20);"
+            " border-radius: 12px; padding: 0 40px 0 38px;"
+            f" color: {T.TEXT}; {T.css_font(14)}"
+            f" selection-background-color: {T.LIME}; selection-color: {T.ON_LIME}; }}"
+            " QLineEdit:focus { border-color: rgba(198,244,50,120); }")
+        self._search.textChanged.connect(lambda _t: self._rebuild_grid(animate=True))
+        _SearchGlyph(self._search)
+        self._keycap = _Keycap(self._search)
+        fl.addWidget(self._search)
 
-        self._sort_combo = QComboBox()
-        self._sort_combo.setFixedHeight(28)
-        self._sort_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self._sort_combo.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._sort_combo.setStyleSheet(self._combo_style())
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self._chips_lay = QHBoxLayout()
+        self._chips_lay.setSpacing(8)
+        row.addLayout(self._chips_lay)
+        row.addStretch(1)
+        seg = QWidget()
+        self._seg = seg
+        seg.setObjectName("seg")
+        seg.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        seg.setStyleSheet(
+            "QWidget#seg { background: rgba(255,255,255,13); border-radius: 10px; }"
+            " QPushButton { min-height: 26px; max-height: 26px; padding: 0 10px; border: none;"
+            f" border-radius: 7px; background: transparent; color: {T.TEXT_DIM}; {T.css_font(12)} }}"
+            f" QPushButton:hover {{ color: {T.TEXT}; }}"
+            f" QPushButton:checked {{ background: rgba(255,255,255,31); color: {T.TEXT}; }}")
+        sl = QHBoxLayout(seg)
+        sl.setContentsMargins(3, 3, 3, 3)
+        sl.setSpacing(0)
+        self._sort_btns: list[QPushButton] = []
         for label, mode in _SORT_MODES:
-            self._sort_combo.addItem(label, mode)
-        self._sort_combo.currentIndexChanged.connect(self._on_sort_changed)
-        fl.addWidget(self._sort_combo)
-
-        fl.addStretch()
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setChecked(mode == self._sort_mode)
+            b.clicked.connect(lambda _c, m=mode: self._on_sort_mode(m))
+            sl.addWidget(b)
+            self._sort_btns.append(b)
+        row.addWidget(seg)
+        fl.addLayout(row)
         root.addWidget(self._filter_bar)
+        self._chip_btns: list[QPushButton] = []
+
+        # ── Storage quota card (only with gallery.quota_gb > 0) ──────
+        self._storage_wrap = QWidget()
+        _solid_bg(self._storage_wrap)
+        sw = QVBoxLayout(self._storage_wrap)
+        sw.setContentsMargins(_PAD, 0, _PAD, 14)
+        sw.setSpacing(0)
+        self._storage = _StorageCard(self._review_cleanup)
+        sw.addWidget(self._storage)
+        self._storage_wrap.hide()
+        root.addWidget(self._storage_wrap)
 
         # ── Scroll area ──────────────────────────────────────────
         self._scroll = QScrollArea()
@@ -1190,9 +1945,10 @@ class GalleryPanel(QWidget):
         self._scroll.setStyleSheet("""
             QScrollArea, QAbstractScrollArea { border: none; }
             QScrollBar:vertical {
-                background: rgba(255,255,255,8); width: 4px; border: none; }
+                background: transparent; width: 6px; border: none; margin: 4px 2px; }
             QScrollBar::handle:vertical {
-                background: rgba(255,255,255,45); border-radius: 2px; min-height: 20px; }
+                background: rgba(255,255,255,40); border-radius: 2px; min-height: 24px; }
+            QScrollBar::handle:vertical:hover { background: rgba(255,255,255,70); }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
         """)
 
@@ -1206,6 +1962,22 @@ class GalleryPanel(QWidget):
         self._scroll.setWidget(self._content)
         root.addWidget(self._scroll, 1)
 
+        hint = QLabel(
+            f"<span style='color:{T.TEXT_2}'>\u2190 \u2192 \u2191 \u2193</span> move &nbsp;&nbsp;"
+            f"<span style='color:{T.TEXT_2}'>Space</span> select &nbsp;&nbsp;"
+            f"<span style='color:{T.TEXT_2}'>Shift</span> range &nbsp;&nbsp;"
+            f"<span style='color:{T.TEXT_2}'>Enter</span> open &nbsp;&nbsp;"
+            f"<span style='color:{T.TEXT_2}'>S</span> star &nbsp;&nbsp;"
+            f"<span style='color:{T.TEXT_2}'>Del</span> to Recycle Bin")
+        hint.setTextFormat(Qt.TextFormat.RichText)
+        self._hint = hint
+        hint.setFixedHeight(46)
+        hint.setStyleSheet(
+            f"color: {T.TEXT_FAINT}; background: {T.SIDEBAR}; border-top: 1px solid rgba(255,255,255,18);"
+            f" padding: 0 {_PAD}px; {T.css_font(12)}")
+        root.addWidget(hint)
+        self._search.installEventFilter(self)
+
     # ── Public API ───────────────────────────────────────────────────────────
 
     def set_videos(self, videos: list[dict]) -> None:
@@ -1218,6 +1990,11 @@ class GalleryPanel(QWidget):
         for grp in self._groups:
             grp.refresh_pixmaps(path_map)
 
+    def set_preview_path(self, path: str | None) -> None:
+        self._preview_path = path
+        for grp in self._groups:
+            grp.set_preview_path(path)
+
     def set_compress(self, path: str | None, pct: int) -> None:
         self._compress_path = path
         self._compress_pct  = pct
@@ -1228,35 +2005,125 @@ class GalleryPanel(QWidget):
         for grp in self._groups:
             grp.repaint_tiles()
 
+    @property
+    def stars(self) -> "_stars.StarStore":
+        return self._stars
+
+    def set_storage_policy(self, quota_gb, cleanup_days) -> None:
+        """gallery.quota_gb / gallery.cleanup_days from the config.  A quota
+        of 0 hides the storage card."""
+        try:
+            q = float(quota_gb or 0)
+        except (TypeError, ValueError):
+            q = 0.0
+        try:
+            d = int(cleanup_days)
+        except (TypeError, ValueError):
+            d = 30
+        self._quota_gb = max(0.0, q)
+        self._cleanup_days = max(1, d)
+        self._refresh_storage()
+
     # ── Folder filter / sort ──────────────────────────────────────────────────
 
+    @staticmethod
+    def _chip_qss() -> str:
+        # Built on demand: css_font() asks QFontDatabase, which only works once
+        # a QApplication exists — and obsplay.py imports this module before that.
+        return (
+            "QPushButton { min-height: 30px; max-height: 30px; padding: 0 12px; border-radius: 15px;"
+            " border: 1px solid rgba(255,255,255,26); background: transparent;"
+            f" color: {T.TEXT_2}; {T.css_font(12.5)} }}"
+            " QPushButton:hover { border-color: rgba(255,255,255,56); }"
+            f" QPushButton:checked {{ background: {T.LIME}; border-color: {T.LIME};"
+            f" color: {T.ON_LIME}; font-weight: 600; }}")
+
     def _rebuild_filter(self) -> None:
-        folders = sorted({v.get("game", "") for v in self._all_videos if v.get("game", "")})
-        self._folder_combo.blockSignals(True)
-        self._folder_combo.clear()
-        self._folder_combo.addItem("All")
-        for f in folders:
-            self._folder_combo.addItem(f)
-        idx = self._folder_combo.findText(self._active_folder)
-        self._folder_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        self._folder_combo.blockSignals(False)
-        self._folder_combo.setVisible(len(folders) > 0)
+        counts: dict[str, int] = {}
+        for v in self._all_videos:
+            g = v.get("game", "")
+            if g and not v.get("pending"):
+                counts[g] = counts.get(g, 0) + 1
+        # The busiest folders get a chip; the rest are a search away.
+        games = sorted(counts, key=lambda g: -counts[g])[:3]
+        if self._active_folder not in ("All", _STARRED) and self._active_folder not in counts:
+            self._active_folder = "All"
+
+        for b in self._chip_btns:
+            # Out of the layout now, not when deleteLater runs: a star toggle
+            # rebuilds the row again before the event loop gets a turn.
+            self._chips_lay.removeWidget(b)
+            b.hide()
+            b.deleteLater()
+        self._chip_btns.clear()
+        finished = [v for v in self._all_videos if not v.get("pending")]
+        total = len(finished)
+        n_star = self._stars.count_in(v.get("path", "") for v in finished)
+        if total:
+            fm = QFontMetrics(T.font(12.5))
+
+            def chip_w(text: str) -> int:
+                return fm.horizontalAdvance(text) + 28 + 8
+
+            def add_chip(value: str, text: str, tip: str) -> None:
+                b = QPushButton(text)
+                b.setToolTip(tip)
+                b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+                b.setProperty("folder", value)
+                b.setCheckable(True)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setStyleSheet(self._chip_qss())
+                b.setChecked(value == self._active_folder)
+                b.clicked.connect(lambda _c, f=value: self._on_folder_changed(f))
+                self._chips_lay.addWidget(b)
+                self._chip_btns.append(b)
+
+            star_text = f"Starred  {n_star}"
+            # "Starred" always closes the row, so its width is reserved first
+            room = (_WIDTH - 2 * _PAD - self._seg.sizeHint().width() - 16) - chip_w(star_text)
+            used = 0
+            for name, n in [("All", total)] + [(g, counts[g]) for g in games]:
+                # "Minecraft 26.3 - Singleplayer" -> "Minecraft 26.3…"; the
+                # full name is in the tooltip and the search finds it.
+                label = fm.elidedText(name, Qt.TextElideMode.ElideRight, 78)
+                text = f"{label}  {n}"
+                width = chip_w(text)
+                if name != "All" and used + width > room:
+                    break                     # a chip that doesn't fit whole is left out
+                used += width
+                add_chip(name, text, name)
+            add_chip(_STARRED, star_text, "Starred clips (S stars the selection)")
         self._filter_bar.setVisible(bool(self._all_videos))
+
+        size = sum(int(v.get("size_bytes") or 0) for v in finished)
+        self._count_lbl.setText(
+            f"{total} clip{'s' if total != 1 else ''} · {_scanner.fmt_size(size)}" if total else "")
+        self._refresh_storage()
 
     def _on_folder_changed(self, text: str) -> None:
         self._active_folder = text
-        self._rebuild_grid()
+        for b in self._chip_btns:
+            b.setChecked(b.property("folder") == text)
+        self._rebuild_grid(animate=True)
 
-    def _on_sort_changed(self, index: int) -> None:
-        mode = self._sort_combo.itemData(index)
-        if mode:
+    def _on_sort_mode(self, mode: str) -> None:
+        if mode != self._sort_mode:
             self._sort_mode = mode
-            self._rebuild_grid()
+            self._rebuild_grid(animate=True)
 
     def _filtered(self) -> list[dict]:
-        if self._active_folder == "All":
-            return self._all_videos
-        return [v for v in self._all_videos if v.get("game", "") == self._active_folder]
+        vids = self._all_videos
+        if self._active_folder == _STARRED:
+            vids = [v for v in vids if not v.get("pending")
+                    and self._stars.is_starred(v.get("path", ""))]
+        elif self._active_folder != "All":
+            vids = [v for v in vids if v.get("game", "") == self._active_folder]
+        q = self._search.text().strip().lower()
+        if q:
+            vids = [v for v in vids if v.get("pending")
+                    or q in (v.get("filename") or "").lower()
+                    or q in (v.get("game") or "").lower()]
+        return vids
 
     def _sorted(self, videos: list[dict]) -> list[dict]:
         mode = self._sort_mode
@@ -1274,9 +2141,14 @@ class GalleryPanel(QWidget):
 
     # ── Grid rebuild ──────────────────────────────────────────────────────────
 
-    def _rebuild_grid(self, keep_scroll: bool = False) -> None:
+    def _rebuild_grid(self, keep_scroll: bool = False, animate: bool = False) -> None:
+        """animate: tiles enter staggered -- only for a filter/sort/search
+        change the user just made.  Rescans and keep_scroll rebuilds (rename,
+        delete) swap the grid in place."""
         bar = self._scroll.verticalScrollBar()
         offset = bar.value() if keep_scroll else 0
+        animate = animate and not keep_scroll and self.isVisible()
+        self._stop_entrance()
 
         for grp in self._groups:
             grp.deleteLater()
@@ -1288,13 +2160,23 @@ class GalleryPanel(QWidget):
 
         videos = self._sorted(self._filtered())
         if not videos:
-            lbl = QLabel("No recordings found.")
+            searching = bool(self._search.text().strip())
+            if searching:
+                text = "Nothing matches that search."
+            elif self._active_folder == _STARRED:
+                text = "No starred clips yet. Press S on a clip to star it."
+            else:
+                text = "No recordings yet."
+            lbl = QLabel(text)
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setFixedHeight(80)
+            lbl.setFixedHeight(96)
             lbl.setStyleSheet(
-                f"color: rgba(255,255,255,60); font-size: 13px; "
-                f"background: transparent; {_F}")
+                f"color: {T.TEXT_FAINT}; background: transparent; {T.css_font(13)}")
             self._content_lay.insertWidget(0, lbl)
+            self._focus_card = None
+            self._update_pulse()
+            if animate:
+                self._start_entrance()
             return
 
         if self._sort_mode == "date":
@@ -1308,16 +2190,171 @@ class GalleryPanel(QWidget):
             batches = [("", videos)]
 
         for label, vids in batches:
-            grp = _TileGroup(label, vids, self._on_play, self._on_tile_changed)
+            grp = _TileGroup(label, vids, self._on_play, self._on_tile_changed,
+                             self._on_card_select, self._stars, self._on_card_hover)
+            grp.set_preview_path(self._preview_path)
             self._groups.append(grp)
             self._content_lay.insertWidget(self._content_lay.count() - 1, grp)
 
         # Re-apply compress state to freshly created tiles
         if self._compress_path:
             self.set_compress(self._compress_path, self._compress_pct)
+        self._sync_selection()
 
         if keep_scroll and offset:
             QTimer.singleShot(0, lambda: bar.setValue(min(offset, bar.maximum())))
+        if animate:
+            self._start_entrance()
+
+    # -- Motion ---------------------------------------------------------------
+
+    def _stop_entrance(self) -> None:
+        self._enter_gen += 1            # a queued _run_entrance becomes stale
+        _settle(self._enter_anim)
+        self._enter_anim = None
+
+    def _start_entrance(self, delay: int = 0) -> None:
+        """Hide the new tiles now (no flash of the final grid), pick the ones
+        in view once the layout has settled, and stagger those in."""
+        self._stop_entrance()
+        for c in self._all_cards():
+            c.set_enter(0.0)
+        gen = self._enter_gen
+        QTimer.singleShot(0, lambda: self._run_entrance(gen, delay))
+
+    def _in_view_cards(self) -> list:
+        # New groups are shown by a queued call and only then take space in
+        # the layout; settle it explicitly before measuring.
+        self._content_lay.activate()
+        for g in self._groups:
+            g.layout().activate()
+            g._grid_lay.activate()
+        # Everything that is on screen animates — a tall panel shows 20+
+        # tiles, and animating only some of them read as "half loaded".
+        # Tiles below the fold are simply there when scrolled to.
+        vp = self._scroll.viewport()
+        picked = []
+        for c in self._all_cards():
+            if len(picked) >= _ENTER_CAP:
+                break
+            y = c.mapTo(vp, QPoint(0, 0)).y()
+            if y + c.height() > 0 and y < vp.height():
+                picked.append(c)
+        return picked
+
+    def _run_entrance(self, gen: int, delay: int) -> None:
+        if gen != self._enter_gen:
+            return
+        cards = self._all_cards()
+        if not self.isVisible():
+            for c in cards:
+                c.set_enter(1.0)
+            return
+        if not cards:
+            # Empty state: the message rises like the rest of the content
+            items = [self._content_lay.itemAt(i).widget()
+                     for i in range(self._content_lay.count())]
+            labels = [w for w in items if isinstance(w, QLabel)]
+            self._content_lay.activate()
+            self._enter_anim = anim.rise(labels, dy=14, ms=_RISE_MS, delay=delay,
+                                         stagger=0, easing=_EASE)
+            return
+        picked = self._in_view_cards()
+        chosen = set(map(id, picked))
+        for c in cards:
+            if id(c) not in chosen:
+                c.set_enter(1.0)        # out of view: just be there
+        # Stagger by grid position: rows in sequence, a short ripple across
+        # each row — one wave down the screen whatever the month grouping.
+        vp = self._scroll.viewport()
+        ys = sorted({c.mapTo(vp, QPoint(0, 0)).y() for c in picked})
+        xs = sorted({c.mapTo(vp, QPoint(0, 0)).x() for c in picked})
+        offsets = []
+        for c in picked:
+            pt = c.mapTo(vp, QPoint(0, 0))
+            offsets.append(ys.index(pt.y()) * _ENTER_ROW_MS + xs.index(pt.x()) * _ENTER_COL_MS)
+        total = delay + (max(offsets) if offsets else 0) + _ENTER_MS
+        curve = QEasingCurve(_EASE)
+
+        def step(p: float) -> None:
+            t = p * total
+            for i, c in enumerate(picked):
+                if sip.isdeleted(c):
+                    continue
+                k = (t - delay - offsets[i]) / _ENTER_MS
+                c.set_enter(0.0 if k <= 0 else 1.0 if k >= 1 else curve.valueForProgress(k))
+
+        def settle() -> None:
+            for c in picked:
+                if not sip.isdeleted(c):
+                    c.set_enter(1.0)
+
+        handle = anim.tween(total, step, QEasingCurve.Type.Linear, settle)
+        _stop = handle.stop
+
+        def stop_and_settle() -> None:
+            _stop()
+            settle()
+        handle.stop = stop_and_settle
+        self._enter_anim = handle
+
+    def _open_motion(self) -> None:
+        """Panel opening: the search/filter block rises (.08 s), the tiles
+        follow from .14 s."""
+        _settle(self._rise_anim)
+        self._rise_anim = None
+        risers = [w for w in (self._filter_bar, self._storage_wrap) if w.isVisible()]
+        if risers:
+            self._rise_anim = anim.rise(risers, dy=14, ms=_RISE_MS,
+                                        delay=80, stagger=60, easing=_EASE)
+        self._start_entrance(delay=140)
+
+    def _update_pulse(self) -> None:
+        card = self._focus_card
+        want = (self.isVisible() and card is not None and not sip.isdeleted(card)
+                and card._focused)
+        if want and not self._pulse.isActive():
+            self._pulse.start()
+        elif not want and self._pulse.isActive():
+            self._pulse.stop()
+
+    def _pulse_tick(self) -> None:
+        card = self._focus_card
+        if card is None or sip.isdeleted(card) or not card._focused or not self.isVisible():
+            self._pulse.stop()
+            return
+        card.update()
+
+    def _on_card_hover(self, card, on: bool) -> None:
+        if on:
+            self._hover_card = card
+            if self.isVisible() and not self._motion.isActive():
+                self._motion.start()
+        elif card is self._hover_card:
+            self._hover_card = None
+            self._motion.stop()
+
+    def _motion_tick(self) -> None:
+        card = self._hover_card
+        if (card is None or sip.isdeleted(card) or not card._hovered
+                or not self.isVisible()):
+            self._hover_card = None
+            self._motion.stop()
+            return
+        card.update()
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        self._update_pulse()
+
+    def hideEvent(self, e) -> None:
+        super().hideEvent(e)
+        self._pulse.stop()
+        self._motion.stop()
+        self._hover_card = None
+        self._stop_entrance()
+        _settle(self._rise_anim)
+        self._rise_anim = None
 
     # ── Tile file operations ──────────────────────────────────────────────────
 
@@ -1333,15 +2370,18 @@ class GalleryPanel(QWidget):
 
         path = video.get("path", "")
         if action == "deleted":
+            self._stars.forget(path)
             self._all_videos = [v for v in self._all_videos
                                 if v.get("path") != path]
-        elif action == "renamed" and new_path:
+        elif action in ("renamed", "moved") and new_path:
+            self._stars.rename(path, new_path)
             for v in self._all_videos:
                 if v.get("path") == path:
                     v["path"]     = new_path
                     v["filename"] = os.path.basename(new_path)
                     break
         self._rebuild_grid(keep_scroll=True)
+        self._refresh_storage()
         try:
             self._on_changed(action, video, new_path)
         except Exception:
@@ -1362,8 +2402,10 @@ class GalleryPanel(QWidget):
             self.show()
         self._backdrop.show_on(self._get_screen().geometry())
         self._slide(hidden, shown)
+        self._open_motion()
         self.raise_()  # ensure panel sits above the backdrop
         self.activateWindow()
+        self.setFocus()
         QTimer.singleShot(_ANIM_MS + 50, self._arm_autoclose)
 
     def hide_panel(self, force: bool = False) -> None:
@@ -1391,12 +2433,16 @@ class GalleryPanel(QWidget):
         if self._active_sheet is not None:
             self._active_sheet.dismiss()
         self._modal_depth = 0
-        self._backdrop.hide()
+        self._backdrop.dismiss()
         for w in self._linked_companions:
             if w is not None and w.isVisible():
                 closer = getattr(w, "close_player", None)
                 if callable(closer):
-                    closer(force=force)
+                    # Closing the overlay always takes the player with it, even
+                    # mid-export: jobs keep running without the window (status
+                    # capsule, gallery tile and a toast report them).  Only the
+                    # *automatic* close on focus loss waits for a busy player.
+                    closer(force=True)
                 else:
                     w.hide()
 
@@ -1467,20 +2513,356 @@ class GalleryPanel(QWidget):
             self.close_silent()
         super().changeEvent(event)
 
+    # ── Multi-selection ──────────────────────────────────────────────────────
+
+    def _all_cards(self) -> list:
+        return [c for g in self._groups for c in g._cards]
+
+    def _card_for(self, path: str | None):
+        if not path:
+            return None
+        return next((c for c in self._all_cards() if c._video.get("path") == path), None)
+
+    def _on_card_select(self, card, mode: str) -> None:
+        path = card._video.get("path", "")
+        self._kb_focus = False
+        if mode == "range" and self._anchor_path:
+            cards = [c for c in self._all_cards() if not c._is_pending()]
+            paths = [c._video.get("path") for c in cards]
+            if self._anchor_path in paths and path in paths:
+                i, j = sorted((paths.index(self._anchor_path), paths.index(path)))
+                self._sel.update(paths[i:j + 1])
+        else:
+            if path in self._sel:
+                self._sel.discard(path)
+            else:
+                self._sel.add(path)
+            self._anchor_path = path
+        self._focus_path = path
+        self._sync_selection()
+
+    def _clear_selection(self) -> None:
+        self._sel.clear()
+        self._anchor_path = None
+        self._sync_selection()
+
+    def _selected_videos(self) -> list[dict]:
+        return [v for v in self._all_videos
+                if v.get("path") in self._sel and not v.get("pending")]
+
+    def _sync_selection(self) -> None:
+        # Anything can hold the focus ring; only finished files can be selected
+        self._sel &= {v.get("path") for v in self._all_videos if not v.get("pending")}
+        if self._focus_path not in {v.get("path") for v in self._all_videos}:
+            self._focus_path = None
+        selecting = bool(self._sel)
+        self._focus_card = None
+        for c in self._all_cards():
+            p = c._video.get("path")
+            focused = self._kb_focus and p == self._focus_path
+            c.set_selection_state(p in self._sel, focused, selecting)
+            if focused:
+                self._focus_card = c
+        self._update_pulse()
+        vids = self._selected_videos()
+        if vids:
+            self._bulk.set_summary(
+                len(vids), sum(int(v.get("size_bytes") or 0) for v in vids),
+                all_starred=all(self._stars.is_starred(v.get("path", "")) for v in vids),
+                can_compress=any(v.get("kind", "video") == "video" for v in vids))
+        self._bulk.place(bool(vids))
+
+    # ── Bulk actions: star, compress, move, clean-up ─────────────────────────
+
+    def _star_targets(self) -> list[dict]:
+        vids = self._selected_videos()
+        if not vids:
+            card = self._card_for(self._focus_path)
+            if card is not None and not card._is_pending():
+                vids = [card._video]
+        return vids
+
+    def _star_selection(self) -> None:
+        """Star every target; unstar them only when all already are."""
+        vids = self._star_targets()
+        if not vids:
+            return
+        paths = [v.get("path", "") for v in vids]
+        all_on = all(self._stars.is_starred(p) for p in paths)
+        self._stars.set_many(paths, not all_on)
+        self._stars_changed()
+
+    def _stars_changed(self) -> None:
+        self._rebuild_filter()                 # Starred count, clean-up estimate
+        if self._active_folder == _STARRED:
+            self._rebuild_grid(keep_scroll=True)
+        else:
+            self.repaint_tiles()
+            self._sync_selection()             # Star <-> Unstar label
+
+    def _compress_selection(self) -> None:
+        """Queue a Balanced compress per selected clip through the player's
+        export queue (on_compress); frames and unfinished exports are skipped."""
+        vids = [v for v in self._selected_videos() if v.get("kind", "video") == "video"]
+        if not vids or self._on_compress is None:
+            return
+        for v in vids:
+            try:
+                self._on_compress(v)
+            except Exception as exc:
+                print(f"[Gallery] compress failed to queue: {exc}")
+        self._clear_selection()
+
+    def _pick_folder(self, start: str) -> str:
+        # The dialog takes activation away from the panel: freeze autoclose
+        # while it is up, exactly like a context menu or a sheet.
+        _suspend_autoclose(self, True)
+        try:
+            folder = QFileDialog.getExistingDirectory(self, "Move to\u2026", start or "")
+        finally:
+            QTimer.singleShot(180, lambda: _suspend_autoclose(self, False))
+        if self._visible_target:
+            self.raise_()
+            self.activateWindow()
+        return folder or ""
+
+    def _move_selection(self) -> None:
+        vids = self._selected_videos()
+        if not vids or self._moving:
+            return
+        folder = self._pick_folder(os.path.dirname(vids[0].get("path", "")))
+        if not folder:
+            return
+        # Release on the Qt thread: the player may hold one of these files.
+        ready, failed = [], []
+        for v in vids:
+            err = self._on_tile_changed("releasing", v, None)
+            if err:
+                failed.append(f"{v.get('filename') or os.path.basename(v.get('path', ''))}: {err}")
+            else:
+                ready.append(v)
+        self._move_failed = failed
+        if not ready:
+            self._on_move_finished()
+            return
+        # A cross-volume move copies gigabytes — never on the UI thread.
+        self._moving = True
+        threading.Thread(target=self._move_worker, args=(ready, folder),
+                         daemon=True, name="GalleryMove").start()
+
+    def _move_worker(self, vids: list[dict], folder: str) -> None:
+        for v in vids:
+            ok, new, msg = fileops.move_file(v.get("path", ""), folder)
+            self._move_bridge.moved.emit(v, new if ok else "", msg or "")
+        self._move_bridge.finished.emit()
+
+    def _on_file_moved(self, video: dict, new_path: str, msg: str) -> None:
+        old = video.get("path", "")
+        name = video.get("filename") or os.path.basename(old)
+        if not new_path:
+            self._move_failed.append(f"{name}: {msg or 'could not move'}")
+            return
+        if msg:
+            self._move_failed.append(f"{name}: {msg}")
+        if os.path.normcase(new_path) == os.path.normcase(old):
+            return
+        self._stars.rename(old, new_path)
+        self._sel.discard(old)
+        for v in self._all_videos:
+            if v.get("path") == old:
+                v["path"]     = new_path
+                v["filename"] = os.path.basename(new_path)
+                break
+        try:
+            # The owner patches its list and rescans; send the old path along.
+            self._on_changed("moved", dict(video, path=old), new_path)
+        except Exception:
+            pass
+
+    def _on_move_finished(self) -> None:
+        self._moving = False
+        self._rebuild_filter()
+        self._rebuild_grid(keep_scroll=True)
+        failed, self._move_failed = getattr(self, "_move_failed", []), []
+        if failed:
+            listed = "\n".join(failed[:3]) + (f"\n…and {len(failed) - 3} more" if len(failed) > 3 else "")
+            _ModalSheet(self, title=f"Could not move {len(failed)} file{'s' if len(failed) != 1 else ''}",
+                        message=listed, ok_text="OK").present()
+
+    def _cleanup_candidates(self) -> list[dict]:
+        """Unstarred, finished clips older than gallery.cleanup_days."""
+        cutoff = time.time() - self._cleanup_days * 86400
+        return [v for v in self._all_videos
+                if not v.get("pending")
+                and float(v.get("mtime") or 0) < cutoff
+                and not self._stars.is_starred(v.get("path", ""))]
+
+    def _refresh_storage(self) -> None:
+        if not hasattr(self, "_storage"):
+            return
+        show = self._quota_gb > 0
+        self._storage_wrap.setVisible(show)
+        if not show:
+            return
+        used = sum(int(v.get("size_bytes") or 0) for v in self._all_videos if not v.get("pending"))
+        frac = used / (self._quota_gb * 1024 ** 3)
+        warn = frac >= _RING_WARN
+        self._storage_pct = round(frac * 100)
+        self._storage.ring.set_state(frac, warn)
+        self._storage.set_warn(warn)
+        self._storage.title.setText(
+            f"{self._storage_pct}% of your {_quota_label(self._quota_gb)} quota")
+        cands = self._cleanup_candidates()
+        d = self._cleanup_days
+        days = f"{d} day{'s' if d != 1 else ''}"
+        if cands:
+            free = sum(int(v.get("size_bytes") or 0) for v in cands)
+            self._storage.sub.setText(
+                f"Clean-up can free {_short_size(free)}: unstarred replays older than {days}.")
+        else:
+            self._storage.sub.setText(
+                f"Nothing to clean up: no unstarred clips older than {days}.")
+        self._storage.review.setVisible(bool(cands))
+
+    def _review_cleanup(self) -> None:
+        """Clean-up is always a review: list the candidates and ask.  Nothing
+        is ever recycled without this confirmation."""
+        vids = sorted(self._cleanup_candidates(), key=lambda v: float(v.get("mtime") or 0))
+        if not vids:
+            return
+        n, d = len(vids), self._cleanup_days
+        total = sum(int(v.get("size_bytes") or 0) for v in vids)
+        def _line(v: dict) -> str:
+            stem = os.path.splitext(v.get("filename") or os.path.basename(v.get("path", "")))[0]
+            if len(stem) > 38:
+                stem = stem[:37] + "…"
+            return f"{stem}  ·  {_short_size(int(v.get('size_bytes') or 0))}"
+        lines = [_line(v) for v in vids[:4]]
+        if n > 4:
+            lines.append(f"…and {n - 4} more")
+        # Short lines: the sheet's label does not grow for word-wrapped text.
+        msg = ("\n".join(lines)
+               + f"\n\n{_short_size(total)} in unstarred clips older than"
+               f" {d} day{'s' if d != 1 else ''}.\nStarred clips are never included.")
+        self._review_videos = vids
+        confirm_delete_many(self, vids, self._on_tile_changed, on_done=self._sync_selection,
+                            title=f"Clean up {n} clip{'s' if n != 1 else ''}?",
+                            message=msg, ok_text=f"Move {n} to Recycle Bin")
+
+    def _delete_selection(self) -> None:
+        vids = self._selected_videos()
+        if not vids:
+            card = self._card_for(self._focus_path)
+            if card is None or card._is_pending():
+                return
+            vids = [card._video]
+        confirm_delete_many(self, vids, self._on_tile_changed, on_done=self._sync_selection)
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        if hasattr(self, "_bulk") and self._bulk._shown:
+            self._bulk.place(True)
+
+    # ── Keyboard ─────────────────────────────────────────────────────────────
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is getattr(self, "_search", None) and event.type() == QEvent.Type.KeyPress:
+            if event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Escape):
+                # Leave the search field for the grid
+                self.setFocus()
+                if event.key() == Qt.Key.Key_Down:
+                    self._move_focus("first")
+                return True
+        return super().eventFilter(obj, event)
+
+    def _move_focus(self, direction: str) -> None:
+        cards = self._all_cards()
+        if not cards:
+            return
+        cur = self._card_for(self._focus_path)
+        if cur is None or direction == "first":
+            target = cards[0]
+        else:
+            # Spatial move: tiles live in separate month grids, so neighbours
+            # are found by position rather than by index arithmetic.
+            here = cur.mapTo(self._content, QPoint(0, 0))
+            best, best_d = None, None
+            for c in cards:
+                if c is cur:
+                    continue
+                pt = c.mapTo(self._content, QPoint(0, 0))
+                dx, dy = pt.x() - here.x(), pt.y() - here.y()
+                if direction == "left" and not (dy == 0 and dx < 0):
+                    continue
+                if direction == "right" and not (dy == 0 and dx > 0):
+                    continue
+                if direction == "up" and dy >= 0:
+                    continue
+                if direction == "down" and dy <= 0:
+                    continue
+                d = (abs(dy) * 4 + abs(dx)) if direction in ("up", "down") else abs(dx)
+                if best_d is None or d < best_d:
+                    best, best_d = c, d
+            if best is None and direction in ("left", "right"):
+                i = cards.index(cur) + (-1 if direction == "left" else 1)
+                best = cards[i] if 0 <= i < len(cards) else None
+            target = best or cur
+        self._focus_path = target._video.get("path")
+        self._kb_focus = True
+        self._scroll.ensureWidgetVisible(target, 0, 60)
+        self._sync_selection()
+
+    def keyPressEvent(self, e) -> None:
+        k, mods = e.key(), e.modifiers()
+        moves = {Qt.Key.Key_Left: "left", Qt.Key.Key_Right: "right",
+                 Qt.Key.Key_Up: "up", Qt.Key.Key_Down: "down"}
+        if k in moves:
+            prev = self._focus_path
+            self._move_focus(moves[k])
+            if mods & Qt.KeyboardModifier.ShiftModifier and self._focus_path:
+                if self._anchor_path is None:
+                    self._anchor_path = prev or self._focus_path
+                card = self._card_for(self._focus_path)
+                if card is not None and not card._is_pending():
+                    self._on_card_select(card, "range")
+                    self._kb_focus = True
+                    self._sync_selection()
+            return
+        card = self._card_for(self._focus_path)
+        if k == Qt.Key.Key_Space and card is not None and not card._is_pending():
+            self._on_card_select(card, "toggle")
+            self._kb_focus = True
+            self._sync_selection()
+        elif k in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and card is not None:
+            card._open()
+        elif k == Qt.Key.Key_Delete:
+            self._delete_selection()
+        elif k == Qt.Key.Key_S and not (mods & (Qt.KeyboardModifier.ControlModifier
+                                                | Qt.KeyboardModifier.AltModifier)):
+            self._star_selection()
+        elif k == Qt.Key.Key_A and mods & Qt.KeyboardModifier.ControlModifier:
+            self._sel = {c._video.get("path") for c in self._all_cards() if not c._is_pending()}
+            self._sync_selection()
+        elif k == Qt.Key.Key_Slash or (k == Qt.Key.Key_F and mods & Qt.KeyboardModifier.ControlModifier):
+            self._search.setFocus()
+            self._search.selectAll()
+        elif k == Qt.Key.Key_Escape:
+            if self._sel:
+                self._clear_selection()
+            else:
+                self.hide_panel()
+        else:
+            super().keyPressEvent(e)
+            return
+        e.accept()
+
     def _slide(self, start: QPoint, end: QPoint, on_done=None) -> None:
         if self._anim:
             self._anim.stop()
-        a = QPropertyAnimation(self, b"pos")
-        a.setDuration(_ANIM_MS)
-        a.setStartValue(start)
-        a.setEndValue(end)
-        a.setEasingCurve(
-            QEasingCurve.Type.OutCubic if end.x() < start.x()
-            else QEasingCurve.Type.InCubic)
-        if on_done:
-            QTimer.singleShot(_ANIM_MS + 20, on_done)
-        a.start()
-        self._anim = a
+        self._anim = anim.tween(
+            _ANIM_MS, lambda p: self.move(anim.lerp_point(start, end, p)),
+            QEasingCurve.Type.OutQuart if end.x() < start.x() else QEasingCurve.Type.InCubic,
+            on_done)
 
     def paintEvent(self, _) -> None:
         p = QPainter(self)

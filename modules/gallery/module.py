@@ -14,6 +14,7 @@ from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 from core.config import Config
 from core.event_bus import EventBus
 from modules.gallery import scanner as _scanner
+from modules.gallery import stars as _stars
 from modules.gallery import thumbnailer as _thumbnailer
 from modules.gallery.panel import GalleryPanel
 from modules.gallery.player import VideoPlayer
@@ -26,6 +27,7 @@ class _Bridge(QObject):
     trim_progress     = pyqtSignal(str, int)    # path, pct
     trim_done         = pyqtSignal(str, bool)   # out_path, ok
     export_start      = pyqtSignal(str, str, float)  # out_path, src_path, duration_s
+    policy_changed    = pyqtSignal()                 # config edited: quota / clean-up days
 
 
 class GalleryModule:
@@ -49,6 +51,8 @@ class GalleryModule:
         # is being made", not "the source clip is being altered".
         self._pending_export: dict | None = None
         self._panel_paths:    tuple = ()
+        # Starred clips (%LOCALAPPDATA%\OBSPlay\stars.json), shared with the panel
+        self._stars = _stars.StarStore(_stars.default_path())
 
     def start(self, qm_module) -> None:
         widget = getattr(qm_module, "_widget", None)
@@ -61,8 +65,12 @@ class GalleryModule:
             on_close   = self._on_panel_closed,
             on_play    = self._show_player,
             on_changed = self._on_file_changed,
+            stars      = self._stars,
+            on_compress = self._on_bulk_compress,
         )
+        self._apply_storage_policy()
         self._player = VideoPlayer()
+        self._player.preview_changed.connect(self._on_preview_changed)
         self._player.set_compress_callbacks(
             on_progress = self._on_compress_progress,
             on_done     = self._on_compress_done,
@@ -96,12 +104,19 @@ class GalleryModule:
         self._bridge.compress_done.connect(self._on_compress_done_qt)
         self._bridge.trim_progress.connect(self._on_trim_progress_qt)
         self._bridge.trim_done.connect(self._on_trim_done_qt)
+        self._bridge.policy_changed.connect(self._apply_storage_policy)
+        self._config.on_change(self._bridge.policy_changed.emit)
 
         for ev in ("obs.recording_stopped", "obs.replay_buffer_saved",
                    "obs.file_organized", "obs.connected"):
             h = lambda **_: self._schedule_scan()
             self._bus.subscribe(ev, h)
             self._subs.append((ev, h))
+        # Smart Folders moved a clip into its game folder: the star follows.
+        # Fired from its worker thread; the store is thread-safe.
+        h = self._on_file_organized
+        self._bus.subscribe("obs.file_organized", h)
+        self._subs.append(("obs.file_organized", h))
 
         self._schedule_scan()
 
@@ -115,6 +130,29 @@ class GalleryModule:
     def refresh(self) -> None:
         """Rescan the recordings folder. Safe to call from any thread."""
         self._schedule_scan()
+
+    # ── Stars / storage policy / bulk compress ────────────────────────────────
+
+    def _on_file_organized(self, path: str = "", src: str = "", **_) -> None:
+        if src and path:
+            self._stars.rename(src, path)
+
+    def _apply_storage_policy(self) -> None:
+        if self._panel is None:
+            return
+        cfg = self._config.get("gallery") or {}
+        self._panel.set_storage_policy(cfg.get("quota_gb", 0), cfg.get("cleanup_days", 30))
+
+    def _on_bulk_compress(self, video: dict) -> None:
+        """Gallery bulk Compress: one Balanced job per clip, through the same
+        export queue as the player's Export button."""
+        if not self._player or video.get("pending") or video.get("kind", "video") != "video":
+            return
+        path = video.get("path", "")
+        dur = float(video.get("duration_s") or 0.0)
+        if not dur:
+            dur = _thumbnailer.cached_duration(path) or 0.0
+        self._player.enqueue_compress(path, dur, "balanced")
 
     # ── Pending-export placeholder ────────────────────────────────────────────
 
@@ -184,7 +222,7 @@ class GalleryModule:
         re-apply the progress arc to whichever tile owns the in-flight file."""
         vids = self._display_videos()
         if self._qm_widget:
-            self._qm_widget.update_gallery_videos(vids[:10])
+            self._qm_widget.update_gallery_videos(vids)
         if self._panel and self._panel.isVisible():
             paths = tuple(v.get("path", "") for v in vids)
             if paths != self._panel_paths:
@@ -277,6 +315,10 @@ class GalleryModule:
                 return
 
             videos = _scanner.scan(directory)
+            # Files deleted or moved outside OBSPlay lose their star here —
+            # only when the folder is reachable (see StarStore.prune_missing).
+            if videos or os.path.isdir(directory):
+                self._stars.prune_missing(directory, (v["path"] for v in videos))
 
             for v in videos:
                 px = _thumbnailer.get_sync(v["path"])
@@ -365,7 +407,7 @@ class GalleryModule:
     def _on_overlay_show(self) -> None:
         vids = self._display_videos()
         if vids and self._qm_widget:
-            self._qm_widget.update_gallery_videos(vids[:10])
+            self._qm_widget.update_gallery_videos(vids)
             if self._compress_path:
                 strip = getattr(self._qm_widget, "_gallery_strip", None)
                 if strip:
@@ -388,18 +430,33 @@ class GalleryModule:
                 return self._player.release_file(path)
             return None
 
+        # Stars follow the file (a no-op if the panel already did it).
+        if action == "deleted":
+            self._stars.forget(path)
+        elif action in ("renamed", "moved") and new_path:
+            self._stars.rename(path, new_path)
+
         with self._lock:
             if action == "deleted":
                 self._videos = [v for v in self._videos if v.get("path") != path]
-            elif action == "renamed" and new_path:
+            elif action in ("renamed", "moved") and new_path:
                 for v in self._videos:
                     if v.get("path") == path:
                         v["path"]     = new_path
                         v["filename"] = os.path.basename(new_path)
                         break
-        self._push_videos()
+        if action != "moved":
+            # A bulk move reports file by file and the panel has already
+            # patched itself; one rescan settles everything (game, root).
+            self._push_videos()
         self._schedule_scan()
         return None
+
+    def _on_preview_changed(self, path: str) -> None:
+        if self._panel:
+            self._panel.set_preview_path(path or None)
+        if self._qm_widget:
+            self._qm_widget._gallery_strip.set_preview_path(path or None)
 
     def _show_player(self, video: dict) -> None:
         if not self._player:

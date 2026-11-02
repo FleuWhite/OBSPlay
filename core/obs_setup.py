@@ -411,7 +411,7 @@ def write_profile(
 # ---------------------------------------------------------------------------
 
 def configure_obs_shell(select_profile: bool = True) -> None:
-    """Make OBS open our profile and live in the tray. Requires OBS closed."""
+    """Make OBS open our profile as a normal window. Requires OBS closed."""
     path = obs_locator.user_ini_path()
     if not path:
         raise RuntimeError("OBS configuration directory not found")
@@ -423,8 +423,8 @@ def configure_obs_shell(select_profile: bool = True) -> None:
 
     _set(parser, "BasicWindow", {
         "SysTrayEnabled": True,
-        "SysTrayWhenStarted": True,      # start hidden in the tray
-        "SysTrayMinimizeToTray": True,
+        "SysTrayWhenStarted": False,     # open the window, not hidden in the tray
+        "SysTrayMinimizeToTray": False,
     })
     _set(parser, "General", {
         # Skips the auto-configuration wizard on a never-launched OBS, which
@@ -434,6 +434,23 @@ def configure_obs_shell(select_profile: bool = True) -> None:
         "ConfirmOnExit": False,
     })
 
+    _write_ini(parser, path)
+
+
+def undo_tray_start() -> None:
+    """Clear the start-in-tray flags earlier setups wrote. Requires OBS closed.
+
+    Writes only when one of those flags is actually on, so an already clean
+    config is never rewritten.
+    """
+    path = obs_locator.user_ini_path()
+    if not path or not os.path.isfile(path):
+        return
+    parser = _read_ini(path)
+    keys = ("SysTrayWhenStarted", "SysTrayMinimizeToTray")
+    if not any(parser.getboolean("BasicWindow", k, fallback=False) for k in keys):
+        return
+    _set(parser, "BasicWindow", {k: False for k in keys})
     _write_ini(parser, path)
 
 

@@ -1,16 +1,18 @@
 """
 Start, stop and supervise the OBS process.
 
-OBSPlay owns OBS's lifecycle: the user launches OBSPlay, OBS comes up hidden in
-the tray with the replay buffer already running, and neither ever needs to be
-touched directly.
+OBSPlay owns OBS's lifecycle: the user launches OBSPlay, OBS comes up with the
+replay buffer already running, and neither ever needs to be started by hand.
+OBS opens as a normal window rather than hidden in the tray.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.wintypes
 import os
 import subprocess
+import sys
 import time
 
 from core import obs_locator, obs_setup
@@ -41,7 +43,7 @@ def _top_level_windows_for(pids: set[int]) -> list[int]:
 
 def launch(
     start_replay_buffer: bool = True,
-    minimize_to_tray: bool = True,
+    minimize_to_tray: bool = False,
     profile: str | None = obs_setup.PROFILE_NAME,
     collection: str | None = None,
 ) -> subprocess.Popen | None:
@@ -69,11 +71,33 @@ def launch(
 
     # OBS resolves its plugin and data paths relative to the working directory,
     # so it must be launched from bin/64bit.
-    return subprocess.Popen(
-        args,
-        cwd=bin_dir,
-        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | _NO_WIN,
-    )
+    with _plain_dll_search():
+        return subprocess.Popen(
+            args,
+            cwd=bin_dir,
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | _NO_WIN,
+        )
+
+
+@contextlib.contextmanager
+def _plain_dll_search():
+    """Start children without the frozen app's DLL directory.
+
+    The PyInstaller bootloader calls SetDllDirectory(_internal), and child
+    processes inherit it: OBS then loaded our VCRUNTIME140 DLLs, ran on the
+    wrong runtime and kept _internal locked, so a rebuild or upgrade failed
+    with "Access is denied" until OBS was closed.
+    """
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not meipass:
+        yield
+        return
+    kernel32 = ctypes.windll.kernel32
+    kernel32.SetDllDirectoryW(None)
+    try:
+        yield
+    finally:
+        kernel32.SetDllDirectoryW(meipass)
 
 
 def request_close() -> bool:

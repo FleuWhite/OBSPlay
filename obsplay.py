@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox            # noqa: E402
 
 from core import (                                               # noqa: E402
     autostart, bootstrap, obs_launcher, obs_locator, paths, single_instance,
+    track_names,
 )
 from core.config import Config                                   # noqa: E402
 from core.event_bus import EventBus                              # noqa: E402
@@ -88,11 +89,13 @@ class OBSPlayApp:
 
         notifications = NotificationsModule(self._config, self._bus)
         notifications.start()
+        self._notifications = notifications
 
         status_indicator = StatusIndicatorModule(self._config, self._bus)
         status_indicator.start()
 
-        quick_menu = QuickMenuModule(self._config, self._bus, self._ws, self._hotkeys)
+        quick_menu = QuickMenuModule(self._config, self._bus, self._ws, self._hotkeys,
+                                     on_open_settings=self._open_settings)
         quick_menu.start()
 
         gallery = GalleryModule(self._config, self._bus)
@@ -115,6 +118,11 @@ class OBSPlayApp:
         self._bus.subscribe("obs.disconnected", lambda **_: self._set_tray_status("Waiting for OBS"))
         self._bus.subscribe("obs.recording_started", lambda **_: self._set_recording_active(True))
         self._bus.subscribe("obs.recording_stopped", lambda **_: self._set_recording_active(False))
+        # Pin OBS's track routing to each saved clip so the editor can name
+        # its audio lanes ("Discord", "Mic/Aux") even after the routing changes.
+        for event in ("obs.replay_buffer_saved", "obs.recording_stopped"):
+            self._bus.subscribe(
+                event, lambda path="", **_: track_names.snapshot_async(self._ws, path))
 
         # Modules reload their settings from disk when this notices a change,
         # which is how the settings window applies edits without a restart.
@@ -163,6 +171,8 @@ class OBSPlayApp:
 
         # OBS is the source of truth for where recordings land — the user may
         # have changed it in OBS directly.
+        track_names.refresh(self._ws)
+
         directory = self._ws.record_directory()
         if directory and directory != self._config.get("gallery", "recordings_path"):
             self._config.set("gallery", "recordings_path", directory)
@@ -189,7 +199,8 @@ class OBSPlayApp:
     def _open_settings(self) -> None:
         from ui.settings_window import SettingsWindow
         SettingsWindow.show_singleton(
-            self._config, self._ws, on_check_updates=lambda: self._check_for_updates(True)
+            self._config, self._ws, on_check_updates=lambda: self._check_for_updates(True),
+            on_test_notification=self._notifications.show_test,
         )
 
     def _restart_obs(self) -> None:

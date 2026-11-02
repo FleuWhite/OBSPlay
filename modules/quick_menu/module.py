@@ -28,8 +28,10 @@ from modules.quick_menu.menu import QuickMenuWidget
 class _Bridge(QObject):
     toggle_menu   = pyqtSignal()
     replay_saved  = pyqtSignal()
-    # rec_active, rec_paused, rpl_active, rec_start (float|None), rec_accum (float)
-    state_changed = pyqtSignal(bool, bool, bool, object, float)
+    connected     = pyqtSignal(bool)
+    # rec_active, rec_paused, rpl_active, rec_start (float|None), rec_accum (float),
+    # rpl_start (float|None — None when the buffer predates our connection)
+    state_changed = pyqtSignal(bool, bool, bool, object, float, object)
 
 
 # ---------------------------------------------------------------------------
@@ -45,11 +47,13 @@ class QuickMenuModule:
     :class:`core.hotkeys.HotkeyManager` that owns the overlay's global binding.
     """
 
-    def __init__(self, config: Config, bus: EventBus, obs_client, hotkeys=None):
+    def __init__(self, config: Config, bus: EventBus, obs_client, hotkeys=None,
+                 on_open_settings=None):
         self._config     = config
         self._bus        = bus
         self._obs_client = obs_client
         self._hotkeys    = hotkeys
+        self._on_open_settings = on_open_settings
         self._widget: QuickMenuWidget | None = None
         self._bridge     = _Bridge()
         self._subs: list[tuple[str, callable]] = []
@@ -62,6 +66,8 @@ class QuickMenuModule:
         self._rpl_active = False
         self._rec_start:  float | None = None
         self._rec_accum:  float = 0.0
+        self._rpl_start:  float | None = None
+        self._connected_at = 0.0
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -79,8 +85,10 @@ class QuickMenuModule:
             on_toggle_replay     = lambda: self._obs_client.send_command("toggle_replay_buffer"),
             on_save_replay       = lambda: self._obs_client.send_command("save_replay"),
             on_open_recordings   = lambda: self._obs_client.send_command("open_recordings"),
+            on_open_settings     = self._on_open_settings,
         )
         self._widget.update_hotkey_hint(hotkey_str)
+        self._apply_config_to_widget()
 
         self._bridge.toggle_menu.connect(
             self._on_toggle,
@@ -95,6 +103,10 @@ class QuickMenuModule:
             self._on_replay_saved_qt,
             Qt.ConnectionType.QueuedConnection,
         )
+        self._bridge.connected.connect(
+            self._widget.set_connected,
+            Qt.ConnectionType.QueuedConnection,
+        )
 
         handlers = {
             "obs.recording_started":     self._on_rec_started,
@@ -105,6 +117,7 @@ class QuickMenuModule:
             "obs.replay_buffer_stopped": self._on_rpl_stopped,
             "obs.replay_buffer_saved":   self._on_rpl_saved,
             "obs.connected":             self._on_connected,
+            "obs.disconnected":          self._on_disconnected,
         }
         for ev, h in handlers.items():
             self._bus.subscribe(ev, h)
@@ -132,6 +145,7 @@ class QuickMenuModule:
             self._rpl_active,
             self._rec_start,
             self._rec_accum,
+            self._rpl_start,
         )
 
     def _on_rec_started(self, **_) -> None:
@@ -162,10 +176,15 @@ class QuickMenuModule:
 
     def _on_rpl_started(self, **_) -> None:
         self._rpl_active = True
+        # Right after connecting, OBS replays its current output state: a
+        # buffer reported then was already running, for an unknown time.
+        fresh = time.time() - self._connected_at > 3.0
+        self._rpl_start = time.time() if fresh else None
         self._emit_state()
 
     def _on_rpl_stopped(self, **_) -> None:
         self._rpl_active = False
+        self._rpl_start = None
         self._emit_state()
 
     def _on_rpl_saved(self, **_) -> None:
@@ -177,7 +196,12 @@ class QuickMenuModule:
 
     def _on_connected(self, **_) -> None:
         # OBSWebSocket replays the current output state right after obs.connected
+        self._connected_at = time.time()
+        self._bridge.connected.emit(True)
         self._emit_state()
+
+    def _on_disconnected(self, **_) -> None:
+        self._bridge.connected.emit(False)
 
     # ------------------------------------------------------------------ Qt-thread slot
 
@@ -188,9 +212,11 @@ class QuickMenuModule:
         rpl_active: bool,
         rec_start,          # float | None (pyqtSignal object type)
         rec_accum:  float,
+        rpl_start,          # float | None
     ) -> None:
         if self._widget is not None:
-            self._widget.set_state(rec_active, rec_paused, rpl_active, rec_start, rec_accum)
+            self._widget.set_state(rec_active, rec_paused, rpl_active,
+                                   rec_start, rec_accum, rpl_start)
 
     # ------------------------------------------------------------------ config change
 
@@ -203,9 +229,23 @@ class QuickMenuModule:
         elif self._widget:
             self._widget.toggle()
 
+    def _apply_config_to_widget(self) -> None:
+        if self._widget is None:
+            return
+        keys = self._config.get("hotkeys") or {}
+        self._widget.set_action_hotkeys(keys.get("save_replay", "alt+f10"),
+                                        keys.get("toggle_recording", "alt+f9"))
+        recording = self._config.get("recording") or {}
+        self._widget.set_replay_length(recording.get("replay_seconds", 300))
+
     def _on_config_change(self) -> None:
         if self._widget is None:
             return
         cfg = self._config.get("quick_menu") or {}
         monitor = cfg.get("monitor", 0)
-        QTimer.singleShot(0, lambda: self._widget and self._widget.update_monitor(monitor))
+
+        def apply() -> None:
+            if self._widget:
+                self._widget.update_monitor(monitor)
+                self._apply_config_to_widget()
+        QTimer.singleShot(0, apply)

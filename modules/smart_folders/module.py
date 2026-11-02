@@ -21,6 +21,7 @@ from PyQt6.QtCore import QTimer
 
 from core.config import Config
 from core.event_bus import EventBus
+from core.fileops import free_path
 from core.winapi import get_foreground_app
 
 # Executables that are never the game being recorded.
@@ -76,15 +77,8 @@ def sanitize(name: str) -> str:
     return name or _UNKNOWN
 
 
-def _free_path(dest: str) -> str:
-    """Never overwrite an existing clip: os.replace would silently destroy it."""
-    if not os.path.exists(dest):
-        return dest
-    stem, ext = os.path.splitext(dest)
-    i = 1
-    while os.path.exists(f"{stem}_{i}{ext}"):
-        i += 1
-    return f"{stem}_{i}{ext}"
+# Shared with the gallery's "Move to…": never overwrite an existing clip.
+_free_path = free_path
 
 
 def game_from_app(app: dict) -> str | None:
@@ -233,7 +227,8 @@ class SmartFoldersModule:
             return
 
         print(f"[SmartFolders] {os.path.basename(path)} -> {game}/")
-        self._bus.emit("obs.file_organized", game=game, path=dest)
+        # src lets the gallery carry a star along with the file.
+        self._bus.emit("obs.file_organized", game=game, path=dest, src=path)
 
     def _move_across_volumes(self, path: str, dest: str) -> bool:
         """Copy to another drive, then drop the source. Only reached when the

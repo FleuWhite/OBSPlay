@@ -2,39 +2,46 @@
 Notification widget + stack manager.
 Each NotificationWidget is a top-level Tool window so that
 setWindowOpacity() and Win32 click-through work correctly.
+
+Every toast has the same shape — icon well, title, optional detail line, a
+thin bar that drains while it is on screen — and its colour says who spoke:
+lime is replay/export, coral is recording, amber needs attention, grey is
+plain information.
 """
 from __future__ import annotations
 
 import ctypes
+import math
+import time
 from typing import Callable
 
-from PyQt6.QtCore import (
-    Qt, QPoint, QRectF, QTimer, QPropertyAnimation, QEasingCurve,
-    QParallelAnimationGroup, pyqtProperty,
-)
-from PyQt6.QtGui import (
-    QPainter, QColor, QBrush, QPen, QPainterPath, QFont,
-)
+from PyQt6 import sip
+from PyQt6.QtCore import Qt, QPoint, QRectF, QTimer, QEasingCurve
+from PyQt6.QtGui import QPainter, QColor, QPen, QPainterPath, QFont, QFontMetrics
 from PyQt6.QtWidgets import QApplication, QWidget
 
-from modules.notifications import icons as _icons
+from ui import anim, glyphs, tokens as T
 
 # ------------------------------------------------------------------
 # Design constants
 # ------------------------------------------------------------------
-NOTIF_WIDTH = 320
-NOTIF_HEIGHT = 56
-NOTIF_RADIUS = 8
-PADDING_H = 12
-ICON_AREA = 36
-ICON_SIZE = _icons.ICON_SIZE
-ICON_MARGIN = 12
-NOTIF_GAP = 8
+NOTIF_WIDTH = 380
+NOTIF_HEIGHT = 68          # two lines; single-line toasts use NOTIF_HEIGHT_1
+NOTIF_HEIGHT_1 = 60
+NOTIF_RADIUS = 16
+PADDING_H = 14
+ICON_AREA = 40
+ICON_MARGIN = 14
+NOTIF_GAP = 10
 MAX_STACK = 3
 
-BG_COLOR = QColor(30, 30, 30, int(0.92 * 255))
-ICON_BG_COLOR = QColor(255, 255, 255, int(0.10 * 255))
-TEXT_COLOR = QColor(255, 255, 255)
+# tone -> (well fill, foreground)
+_TONES = {
+    "lime":  (T.qc(T.LIME, 36), T.qc(T.LIME)),
+    "coral": (T.qc(T.CORAL, 41), T.qc(T.CORAL)),
+    "amber": (T.qc(T.AMBER, 41), T.qc(T.AMBER)),
+    "grey":  (T.white(20), T.qc(T.TEXT_2)),
+}
 
 # ------------------------------------------------------------------
 # Win32 click-through
@@ -56,24 +63,61 @@ def _apply_click_through(hwnd: int) -> None:
 
 
 # ------------------------------------------------------------------
-# Event map
+# Event map: event -> (default title, tone, icon)
 # ------------------------------------------------------------------
-_EVENT_MAP: dict[str, tuple[str, Callable]] = {
-    "obs.replay_buffer_started": ("Instant Replay is on",  _icons.draw_replay_on),
-    "obs.replay_buffer_saved":   ("Replay saved",          _icons.draw_checkmark),
-    "obs.replay_buffer_stopped": ("Instant Replay is off", _icons.draw_replay_off),
-    "obs.recording_started":     ("Recording started",     _icons.draw_record_on),
-    "obs.recording_stopped":     ("Recording saved",       _icons.draw_checkmark),
-    "obs.recording_paused":      ("Recording paused",      _icons.draw_record_paused),
-    "obs.connected":             ("Connected to OBS",      _icons.draw_connected),
-    "obs.disconnected":          ("OBS Disconnected",      _icons.draw_disconnected),
-    "obs.aac_switched":          ("App audio",             _icons.draw_audio),
-    "obs.file_organized":        ("File organized",        _icons.draw_folder),
-    "gallery.compress_done":     ("Compression complete",  _icons.draw_checkmark),
-    "gallery.trim_done":          ("Trim complete",         _icons.draw_checkmark),
+_EVENT_MAP: dict[str, tuple[str, str, str]] = {
+    "obs.replay_buffer_started": ("Instant Replay is on",  "lime",  "live"),
+    "obs.replay_buffer_saved":   ("Replay saved",          "lime",  "check"),
+    "obs.replay_buffer_stopped": ("Instant Replay is off", "grey",  "off"),
+    "obs.recording_started":     ("Recording started",     "coral", "rec"),
+    "obs.recording_stopped":     ("Recording saved",       "coral", "stop"),
+    "obs.recording_paused":      ("Recording paused",      "coral", "pause"),
+    "obs.connected":             ("Connected to OBS",      "lime",  "check"),
+    "obs.disconnected":          ("OBS disconnected",      "amber", "spinner"),
+    "obs.aac_switched":          ("App audio",             "grey",  "music"),
+    "obs.file_organized":        ("File organized",        "grey",  "folder"),
+    "gallery.compress_done":     ("Export finished",       "lime",  "download"),
+    "gallery.trim_done":         ("Export finished",       "lime",  "download"),
+    "gallery.frame_saved":       ("Frame saved",           "grey",  "camera"),
 }
 
 _LONG_DURATION_EVENTS = {"obs.disconnected"}
+
+
+def _draw_well_icon(p: QPainter, kind: str, rect: QRectF, fg: QColor, t: float) -> None:
+    """Icon inside the well.  ``t`` is seconds since the toast appeared."""
+    c = rect.center()
+    p.setPen(Qt.PenStyle.NoPen)
+    if kind == "live":
+        ph = (t % 1.6) / 1.6
+        p.setBrush(QColor(fg.red(), fg.green(), fg.blue(), int(150 * (1 - ph))))
+        r = 5 + 6 * ph
+        p.drawEllipse(c, r, r)
+        p.setBrush(fg)
+        p.drawEllipse(c, 5, 5)
+    elif kind == "off":
+        p.setPen(QPen(T.qc(T.NEUTRAL_FILL), 2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(c, 5, 5)
+    elif kind == "rec":
+        a = 0.35 + 0.65 * (0.5 + 0.5 * math.cos(t / 1.1 * 2 * math.pi))
+        p.setBrush(QColor(fg.red(), fg.green(), fg.blue(), int(255 * a)))
+        p.drawEllipse(c, 6, 6)
+    elif kind == "stop":
+        p.setBrush(fg)
+        p.drawRoundedRect(QRectF(c.x() - 6, c.y() - 6, 12, 12), 3, 3)
+    elif kind == "pause":
+        p.setBrush(fg)
+        p.drawRoundedRect(QRectF(c.x() - 5.5, c.y() - 6.5, 4, 13), 1, 1)
+        p.drawRoundedRect(QRectF(c.x() + 1.5, c.y() - 6.5, 4, 13), 1, 1)
+    elif kind == "spinner":
+        p.setPen(QPen(fg, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        start = -int((t % 1.0) * 360 * 16)
+        p.drawArc(QRectF(c.x() - 8, c.y() - 8, 16, 16), start, 270 * 16)
+    else:
+        s = 20
+        glyphs.draw(p, kind, QRectF(c.x() - s / 2, c.y() - s / 2, s, s), fg, 2.1)
 
 
 # ------------------------------------------------------------------
@@ -81,15 +125,19 @@ _LONG_DURATION_EVENTS = {"obs.disconnected"}
 # ------------------------------------------------------------------
 
 class NotificationWidget(QWidget):
-    def __init__(self, event: str, font_size: int, opacity_pct: int, label: str = ""):
+    def __init__(self, event: str, font_size: int, opacity_pct: int,
+                 label: str = "", sub: str = "", duration_ms: int = 3000):
         # No parent → top-level window → setWindowOpacity works
         super().__init__(None)
 
-        default_text, draw_fn = _EVENT_MAP.get(event, ("Event: " + event, _icons.draw_checkmark))
-        self._text = label if label else default_text
-        self._draw_icon = draw_fn
-        self._font_size = font_size
+        title, tone, icon = _EVENT_MAP.get(event, (event, "grey", "check"))
+        self._title = label or title
+        self._sub = sub
+        self._well, self._fg = _TONES[tone]
+        self._icon = icon
         self._opacity_pct = opacity_pct / 100.0
+        self._duration = max(1, duration_ms)
+        self._born = time.monotonic()
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -98,69 +146,87 @@ class NotificationWidget(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setFixedSize(NOTIF_WIDTH, NOTIF_HEIGHT)
+        self.setFixedSize(NOTIF_WIDTH, NOTIF_HEIGHT if self._sub else NOTIF_HEIGHT_1)
         self.setWindowOpacity(0.0)
-        self.entering = True  # True while enter animation is running
+        self.entering = True   # True while enter animation is running
+        self.exiting = False   # True once the exit animation has started
+        self._enter_anim: anim.Tween | None = None
+        self._exit_anim: anim.Tween | None = None
+        self._move_anim: anim.Tween | None = None
 
-        # Cached font — allocated once per widget instead of on every paint
-        self._font = QFont("Segoe UI", self._font_size)
-        self._font.setWeight(QFont.Weight.Medium)
+        # Cached fonts — allocated once per widget instead of on every paint
+        self._font = T.font(font_size, QFont.Weight.DemiBold)
+        self._sub_font = T.font(12, mono=True)
+        fm = QFontMetrics(self._sub_font)
+        text_w = NOTIF_WIDTH - (PADDING_H + ICON_AREA + ICON_MARGIN) - PADDING_H
+        self._sub = fm.elidedText(self._sub, Qt.TextElideMode.ElideMiddle, text_w)
+
+        # Drives the drain bar, the icon pop and the looping icons
+        self._frame = anim.precise_timer(self)
+        self._frame.timeout.connect(self.update)
 
     def show(self) -> None:
         super().show()
         _apply_click_through(int(self.winId()))
+        self._born = time.monotonic()
+        self._frame.start()
 
-    # ---- Qt properties for animation ----
-
-    def _get_opacity(self) -> float:
-        return self.windowOpacity()
-
-    def _set_opacity(self, v: float) -> None:
-        self.setWindowOpacity(v)
-
-    opacity = pyqtProperty(float, fget=_get_opacity, fset=_set_opacity)
-
-    def _get_pos_x(self) -> int:
-        return self.x()
-
-    def _set_pos_x(self, v: int) -> None:
-        self.move(v, self.y())
-
-    pos_x = pyqtProperty(int, fget=_get_pos_x, fset=_set_pos_x)
+    def hideEvent(self, e) -> None:
+        self._frame.stop()
+        super().hideEvent(e)
 
     # ---- Painting ----
 
     def paintEvent(self, _event) -> None:
+        t = time.monotonic() - self._born
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
 
-        # Background pill
-        bg = QColor(BG_COLOR)
-        bg.setAlphaF(BG_COLOR.alphaF() * self._opacity_pct)
-        p.setBrush(QBrush(bg))
+        body = QPainterPath()
+        body.addRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), NOTIF_RADIUS, NOTIF_RADIUS)
+        bg = T.qc("#121418")
+        bg.setAlphaF(min(1.0, 0.96 * self._opacity_pct / 0.9))
+        p.fillPath(body, bg)
+        p.setPen(QPen(T.white(24), 1))
+        p.drawPath(body)
+
+        # icon well, with a little overshoot pop as the toast lands
+        k = min(1.0, max(0.0, (t - 0.08) / 0.42))
+        pop = 0.55 + 0.45 * k + 0.15 * math.sin(k * math.pi) if k < 1 else 1.0
+        well = QRectF(PADDING_H, (h - ICON_AREA) / 2, ICON_AREA, ICON_AREA)
+        p.save()
+        p.translate(well.center())
+        p.scale(pop, pop)
+        p.translate(-well.center())
         p.setPen(Qt.PenStyle.NoPen)
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(0, 0, NOTIF_WIDTH, NOTIF_HEIGHT), NOTIF_RADIUS, NOTIF_RADIUS)
-        p.drawPath(path)
+        p.setBrush(self._well)
+        p.drawEllipse(well)
+        _draw_well_icon(p, self._icon, well, self._fg, t)
+        p.restore()
 
-        # Icon container
-        icon_x = float(PADDING_H)
-        icon_y = (NOTIF_HEIGHT - ICON_AREA) / 2.0
-        p.setBrush(QBrush(ICON_BG_COLOR))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QRectF(icon_x, icon_y, ICON_AREA, ICON_AREA))
-
-        # Icon
-        self._draw_icon(p, icon_x + (ICON_AREA - ICON_SIZE) / 2,
-                           icon_y + (ICON_AREA - ICON_SIZE) / 2)
-
-        # Text
+        tx = PADDING_H + ICON_AREA + ICON_MARGIN
+        tw = w - tx - PADDING_H
+        p.setPen(T.qc(T.TEXT))
         p.setFont(self._font)
-        p.setPen(QPen(TEXT_COLOR))
-        text_x = PADDING_H + ICON_AREA + ICON_MARGIN
-        p.drawText(QRectF(text_x, 0, NOTIF_WIDTH - text_x - PADDING_H, NOTIF_HEIGHT),
-                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                   self._text)
+        if self._sub:
+            p.drawText(QRectF(tx, h / 2 - 21, tw, 22),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._title)
+            p.setFont(self._sub_font)
+            p.setPen(T.qc(T.TEXT_DIM))
+            p.drawText(QRectF(tx, h / 2 + 2, tw, 18),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._sub)
+        else:
+            p.drawText(QRectF(tx, 0, tw, h),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._title)
+
+        # time left on screen
+        left = max(0.0, 1.0 - t * 1000 / self._duration)
+        if left > 0:
+            p.save()
+            p.setClipPath(body)
+            p.fillRect(QRectF(0, h - 2, w * left, 2), self._fg)
+            p.restore()
         p.end()
 
 
@@ -192,11 +258,14 @@ class NotificationStack:
     # Public
     # ------------------------------------------------------------------
 
-    def show_notification(self, event: str, long_duration: bool = False, label: str = "") -> None:
+    def show_notification(self, event: str, long_duration: bool = False,
+                          label: str = "", sub: str = "") -> None:
         if len(self._stack) >= MAX_STACK:
             self._dismiss(self._stack[0], animate=False)
 
-        w = NotificationWidget(event, self._font_size, self._opacity, label=label)
+        duration = 5000 if long_duration else self._display_ms
+        w = NotificationWidget(event, self._font_size, self._opacity,
+                               label=label, sub=sub, duration_ms=duration)
         self._stack.append(w)
 
         target = self._target_pos(len(self._stack) - 1)
@@ -204,7 +273,6 @@ class NotificationStack:
         w.show()
         self._animate_enter(w, target)
 
-        duration = 5000 if long_duration else self._display_ms
         QTimer.singleShot(duration, lambda: self._dismiss(w))
 
     def update_settings(self, monitor: int, position: str, margin: int,
@@ -230,34 +298,23 @@ class NotificationStack:
 
     def _target_pos(self, index: int) -> QPoint:
         g = self._screen_geometry()
-        slot_h = NOTIF_HEIGHT + NOTIF_GAP
         pos = self._position
-
-        if pos == "top-right":
-            x = g.x() + g.width() - NOTIF_WIDTH - self._margin
-            y = g.y() + self._margin + index * slot_h
-        elif pos == "top-left":
-            x = g.x() + self._margin
-            y = g.y() + self._margin + index * slot_h
-        elif pos == "bottom-right":
-            count = len(self._stack)
-            x = g.x() + g.width() - NOTIF_WIDTH - self._margin
-            y = g.y() + g.height() - self._margin - (count - index) * slot_h
-        elif pos == "bottom-left":
-            count = len(self._stack)
-            x = g.x() + self._margin
-            y = g.y() + g.height() - self._margin - (count - index) * slot_h
+        right = "left" not in pos
+        x = (g.x() + g.width() - NOTIF_WIDTH - self._margin) if right else g.x() + self._margin
+        heights = [w.height() for w in self._stack]
+        if "bottom" in pos:
+            below = sum(hh + NOTIF_GAP for hh in heights[index:])
+            y = g.y() + g.height() - self._margin - below + NOTIF_GAP
         else:
-            x = g.x() + g.width() - NOTIF_WIDTH - self._margin
-            y = g.y() + self._margin + index * slot_h
-
+            above = sum(hh + NOTIF_GAP for hh in heights[:index])
+            y = g.y() + self._margin + above
         return QPoint(x, y)
 
     def _layout_all(self, animate: bool = True) -> None:
         for i, w in enumerate(self._stack):
             target = self._target_pos(i)
             if animate and not w.entering:
-                # Don't touch entering widgets — their enter animation owns pos_x and opacity
+                # Don't touch entering widgets — their enter animation owns x and opacity
                 self._animate_move(w, target)
             else:
                 w.move(target)
@@ -268,79 +325,69 @@ class NotificationStack:
 
     @staticmethod
     def _stop_anim(w: NotificationWidget, attr: str) -> None:
-        anim = getattr(w, attr, None)
-        if anim is not None:
-            anim.stop()
+        tw = getattr(w, attr, None)
+        if tw is not None:
+            tw.stop()
             setattr(w, attr, None)
 
     def _animate_enter(self, w: NotificationWidget, target: QPoint) -> None:
         self._stop_anim(w, "_enter_anim")
-        right_offset = 30 if "right" in self._position else -30
-        w.move(target.x() + right_offset, target.y())
+        right_offset = 28 if "left" not in self._position else -28
+        x0, x1 = target.x() + right_offset, target.x()
+        w.move(x0, target.y())
+        w.entering = True
+        dur = max(self._anim_ms, 380)
+        op_dur = dur * 0.7
+        ease_x = QEasingCurve(QEasingCurve.Type.OutQuart)
+        ease_op = QEasingCurve(QEasingCurve.Type.OutCubic)
 
-        # No parent on animations — avoids Qt ownership/conflict issues
-        anim_x = QPropertyAnimation(w, b"pos_x")
-        anim_x.setDuration(self._anim_ms)
-        anim_x.setStartValue(target.x() + right_offset)
-        anim_x.setEndValue(target.x())
-        anim_x.setEasingCurve(QEasingCurve.Type.OutCubic)
+        # One linear clock, two curves: x slides over the full duration,
+        # opacity reaches 1 at 70 % of it.
+        def step(k: float) -> None:
+            w.move(round(anim.lerp(x0, x1, ease_x.valueForProgress(k))), w.y())
+            w.setWindowOpacity(ease_op.valueForProgress(min(1.0, k * dur / op_dur)))
 
-        anim_op = QPropertyAnimation(w, b"opacity")
-        anim_op.setDuration(self._anim_ms)
-        anim_op.setStartValue(0.0)
-        anim_op.setEndValue(1.0)
-        anim_op.setEasingCurve(QEasingCurve.Type.OutCubic)
+        def done() -> None:
+            w.entering = False
+            w._enter_anim = None
 
-        group = QParallelAnimationGroup()
-        group.addAnimation(anim_x)
-        group.addAnimation(anim_op)
-        group.finished.connect(lambda: setattr(w, "entering", False))
-        group.start()
-        w._enter_anim = group  # keep alive via attribute
+        w._enter_anim = anim.tween(dur, step, QEasingCurve.Type.Linear, done)
 
     def _animate_exit(self, w: NotificationWidget, on_done: Callable) -> None:
-        # Stop enter animation so opacity/pos_x are not contested
+        # Stop enter animation so opacity/x are not contested
         self._stop_anim(w, "_enter_anim")
+        self._stop_anim(w, "_exit_anim")
         w.entering = False
-        dur = max(int(self._anim_ms * 0.8), 150)
-        right_offset = 20 if "right" in self._position else -20
+        w.exiting = True
+        dur = max(int(self._anim_ms * 0.8), 180)
+        right_offset = 20 if "left" not in self._position else -20
+        x0 = w.x()
+        x1 = x0 + right_offset
+        op0 = w.windowOpacity()
 
-        anim_x = QPropertyAnimation(w, b"pos_x")
-        anim_x.setDuration(dur)
-        anim_x.setStartValue(w.x())
-        anim_x.setEndValue(w.x() + right_offset)
-        anim_x.setEasingCurve(QEasingCurve.Type.InCubic)
+        def step(p: float) -> None:
+            w.move(round(anim.lerp(x0, x1, p)), w.y())
+            w.setWindowOpacity(anim.lerp(op0, 0.0, p))
 
-        anim_op = QPropertyAnimation(w, b"opacity")
-        anim_op.setDuration(dur)
-        anim_op.setStartValue(w.windowOpacity())
-        anim_op.setEndValue(0.0)
-        anim_op.setEasingCurve(QEasingCurve.Type.InCubic)
+        def done() -> None:
+            w._exit_anim = None
+            on_done()           # idempotent: _dismiss may have cleaned up already
 
-        group = QParallelAnimationGroup()
-        group.addAnimation(anim_x)
-        group.addAnimation(anim_op)
-        group.start()
-        w._exit_anim = group  # keep alive via attribute
-
-        # QTimer is more reliable than group.finished for cleanup
-        called = [False]
-        def _safe_done():
-            if not called[0]:
-                called[0] = True
-                on_done()
-        QTimer.singleShot(dur + 20, _safe_done)
+        w._exit_anim = anim.tween(dur, step, QEasingCurve.Type.InCubic, done)
 
     def _animate_move(self, w: NotificationWidget, target: QPoint) -> None:
         self._stop_anim(w, "_move_anim")
-        anim = QPropertyAnimation(w, b"pos_x")
-        anim.setDuration(200)
-        anim.setStartValue(w.x())
-        anim.setEndValue(target.x())
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        anim.start()
-        w._move_anim = anim  # keep alive via attribute
-        w.move(w.x(), target.y())
+        start = w.pos()
+
+        def step(p: float) -> None:
+            pt = anim.lerp_point(start, target, p)
+            # an exit slide owns x; the stack shift only moves y then
+            w.move(w.x() if w.exiting else pt.x(), pt.y())
+
+        def done() -> None:
+            w._move_anim = None
+
+        w._move_anim = anim.tween(260, step, QEasingCurve.Type.OutCubic, done)
 
     # ------------------------------------------------------------------
     # Dismiss
@@ -349,12 +396,21 @@ class NotificationStack:
     def _dismiss(self, w: NotificationWidget, animate: bool = True) -> None:
         if w not in self._stack:
             return
+        if animate and w.exiting:
+            return              # already sliding out; its on_done cleans up
 
         def _cleanup():
+            # May run twice (exit on_done after an immediate eviction): once only.
+            if getattr(w, "_cleaned", False):
+                return
+            w._cleaned = True
             if w in self._stack:
                 self._stack.remove(w)
-            w.hide()
-            w.deleteLater()
+            if not sip.isdeleted(w):
+                for attr in ("_enter_anim", "_exit_anim", "_move_anim"):
+                    self._stop_anim(w, attr)
+                w.hide()
+                w.deleteLater()
             self._layout_all(animate=True)
 
         if animate:

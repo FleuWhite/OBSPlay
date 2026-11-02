@@ -79,6 +79,14 @@ def probe_tracks(path: str) -> list[dict]:
     except Exception:
         return []
 
+    # What OBS routed to each stream ("Desktop Audio + Mic/Aux", "Discord"…):
+    # the file itself only says SoundHandler.
+    try:
+        from core import track_names
+        sources = track_names.labels_for(path)
+    except Exception:
+        sources = []
+
     tracks: list[dict] = []
     for i, s in enumerate(streams):
         tracks.append({
@@ -88,6 +96,7 @@ def probe_tracks(path: str) -> list[dict]:
             "sample_rate": int(s.get("sample_rate", 0) or 0),
             "codec":       s.get("codec_name", ""),
             "title":       _track_title(s.get("tags", {}), i),
+            "source":      sources[i] if i < len(sources) else "",
         })
     return tracks
 

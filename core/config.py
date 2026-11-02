@@ -47,6 +47,11 @@ _DEFAULT_CONFIG = {
     },
     "gallery": {
         "recordings_path": "",
+        # Storage quota for the clip library, GB; 0 = no quota (card hidden).
+        "quota_gb": 0,
+        # Clean-up suggestions: unstarred clips older than this many days.
+        # Never deleted automatically — the gallery only offers a review.
+        "cleanup_days": 30,
     },
 }
 

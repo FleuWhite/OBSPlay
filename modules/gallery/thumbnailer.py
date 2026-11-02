@@ -389,6 +389,29 @@ def get_poster(video_path: str) -> QPixmap | None:
     return _load(pp) if ok else None
 
 
+_prefetched: set[str] = set()
+
+
+def cached_poster(video_path: str) -> QPixmap | None:
+    """The 1280 px poster if it is already on disk — a quick file read, safe
+    on the GUI thread.  None when it has not been generated yet."""
+    pp = _poster_path(video_path)
+    return _load(pp) if _written(pp) else None
+
+
+def prefetch_poster(video_path: str) -> None:
+    """Start generating the poster in the background (once per file per
+    session).  Tiles call this on hover, so by the time the click opens the
+    player the sharp frame is usually waiting on disk and the player never
+    swaps a blurry thumbnail for it in front of the user."""
+    if not video_path or video_path in _prefetched or is_image(video_path):
+        return
+    if _written(_poster_path(video_path)):
+        return
+    _prefetched.add(video_path)
+    request_poster(video_path, lambda _p, _px: None)
+
+
 def request_poster(video_path: str,
                    callback: Callable[[str, QPixmap | None], None]) -> None:
     """Async get_poster(). Calls callback(path, pixmap|None)."""

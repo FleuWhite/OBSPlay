@@ -1,12 +1,12 @@
 """
-Audio-track lane widgets for the video editor's "Audio" tab.
+Audio-track rows of the editor timeline, under the filmstrip.
 
 One _AudioTrackLane per audio stream:
 
-    [keep ✓]  Track N · meta        [ ~~~~ waveform ~~~~ ]        [solo]
+    [keep ✓]  Track N · meta        [ ~~~~ waveform ~~~~ ]
 
 The waveform is drawn natively (QPainter) so it themes with the rest of the
-editor (green accent #4CAF50), shades silent regions, syncs a playhead with
+editor (lime accent #C6F432), shades silent regions, syncs a playhead with
 playback, dims the area outside the trim selection, and seeks on click/drag —
 mirroring the conventions in player._Scrubber.
 
@@ -19,13 +19,21 @@ from PyQt6.QtCore import Qt, QRectF, QPointF, pyqtSignal
 from PyQt6.QtGui import QPainter, QColor, QPen, QBrush, QPainterPath
 from PyQt6.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QLabel
 
-_GREEN      = QColor(76, 175, 80)
-_GREEN_DIM  = QColor(76, 175, 80, 110)
+_GREEN      = QColor(198, 244, 50)
+_GREEN_DIM  = QColor(198, 244, 50, 90)
 _GREY       = QColor(255, 255, 255, 50)
 _GREY_FAINT = QColor(255, 255, 255, 22)
 _F          = "font-family: 'Segoe UI', sans-serif;"
 
-LANE_H = 48
+LANE_H = 42
+
+
+def _short(label: str) -> str:
+    try:
+        from core.track_names import short_label
+        return short_label(label)
+    except Exception:
+        return label
 
 
 def _fmt_ms(ms: int) -> str:
@@ -68,7 +76,7 @@ class _KeepToggle(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(_GREEN))
             p.drawRoundedRect(box, 4, 4)
-            pen = QPen(QColor(255, 255, 255, 235), 2.0,
+            pen = QPen(QColor(11, 13, 16), 2.0,
                        Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
                        Qt.PenJoinStyle.RoundJoin)
             p.setPen(pen)
@@ -78,60 +86,6 @@ class _KeepToggle(QWidget):
             p.setPen(QPen(QColor(255, 255, 255, 70), 1.5))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(box, 4, 4)
-        p.end()
-
-
-# ---------------------------------------------------------------------------
-# Solo button — headphones icon, checkable
-# ---------------------------------------------------------------------------
-
-class _SoloBtn(QWidget):
-    toggled = pyqtSignal(bool)
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setFixedSize(30, 30)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("Listen to this track in the preview")
-        self._active  = False
-        self._hovered = False
-
-    def set_active(self, v: bool) -> None:
-        if self._active != v:
-            self._active = v
-            self.update()
-
-    def enterEvent(self, _) -> None:
-        self._hovered = True; self.update()
-
-    def leaveEvent(self, _) -> None:
-        self._hovered = False; self.update()
-
-    def mousePressEvent(self, e) -> None:
-        if e.button() == Qt.MouseButton.LeftButton:
-            self.toggled.emit(True)      # request: listen to this track
-
-    def paintEvent(self, _) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        cx, cy = self.width() / 2.0, self.height() / 2.0
-        if not self.isEnabled():
-            col = QColor(255, 255, 255, 45)        # muted / excluded
-        elif self._active:
-            col = _GREEN
-        else:
-            col = QColor(255, 255, 255, 235 if self._hovered else 150)
-        pen = QPen(col, 1.7, Qt.PenStyle.SolidLine,
-                   Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        # Headband arc
-        p.drawArc(QRectF(cx - 7, cy - 8, 14, 14), 20 * 16, 140 * 16)
-        # Ear cups
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(col))
-        p.drawRoundedRect(QRectF(cx - 8.5, cy - 1, 4, 8), 1.6, 1.6)
-        p.drawRoundedRect(QRectF(cx + 4.5, cy - 1, 4, 8), 1.6, 1.6)
         p.end()
 
 
@@ -159,11 +113,18 @@ class _WaveformView(QWidget):
         self._trim_out_ms = -1
         self._hover_x = -1
         self._dragging = False
+        self._gain = 1.0
 
     # ── data ───────────────────────────────────────────────────────────────
     def set_peaks(self, peaks: list[float]) -> None:
         self._peaks   = peaks or []
         self._loading = False
+        # Scale each track to its own loudest moment: game audio, a quiet
+        # microphone and a whisper of app audio all show their shape instead
+        # of a flat line.  The floor stops a near-silent track's hiss from
+        # being blown up to full height.
+        top = max(self._peaks) if self._peaks else 0.0
+        self._gain = 1.0 / max(top, 0.08)
         self.update()
 
     def set_failed(self) -> None:
@@ -221,11 +182,7 @@ class _WaveformView(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         w, h = self.width(), self.height()
         cy = h / 2.0
-        half = (h / 2.0) - 3.0
-
-        # baseline
-        p.setPen(QPen(QColor(255, 255, 255, 22), 1))
-        p.drawLine(0, int(cy), w, int(cy))
+        half = (h / 2.0) - 2.0
 
         if self._loading:
             p.setPen(QPen(QColor(255, 255, 255, 70), 1, Qt.PenStyle.DashLine))
@@ -246,37 +203,28 @@ class _WaveformView(QWidget):
         body  = _GREEN if self._kept else _GREY
         quiet = _GREEN_DIM if self._kept else _GREY_FAINT
         p.setPen(Qt.PenStyle.NoPen)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        # one vertical bar per pixel column; bucket = max over the columns' span
-        for x in range(w):
+        # Bars, 2 px wide with a 1 px gap, mirrored around the centre line —
+        # each the loudest moment of its slice, scaled by the track's gain.
+        step = 3
+        for x in range(0, w, step):
             i0 = x * n // w
-            i1 = max(i0 + 1, (x + 1) * n // w)
+            i1 = max(i0 + 1, (x + step) * n // w)
             seg = self._peaks[i0:i1]
-            peak = max(seg) if seg else 0.0
-            bar = peak * half
-            if peak < _SILENCE_THR:
-                # render silence as a faint sliver so gaps read clearly
+            raw = max(seg) if seg else 0.0
+            amp = min(1.0, raw * self._gain)
+            if raw < _SILENCE_THR:
                 p.setBrush(QBrush(quiet))
-                p.drawRect(x, int(cy) - 1, 1, 2)
+                p.drawRect(QRectF(x, cy - 1, 2, 2))
             else:
+                bar = max(1.5, amp * half)
                 p.setBrush(QBrush(body))
-                p.drawRect(QRectF(x, cy - bar, 1, bar * 2))
+                p.drawRoundedRect(QRectF(x, cy - bar, 2, bar * 2), 1, 1)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
-        # dim outside the trim selection
-        if self._trim_in_ms >= 0 and self._dur_ms > 0:
-            p.setBrush(QBrush(QColor(0, 0, 0, 120)))
-            in_x  = int(w * self._trim_in_ms  / self._dur_ms)
-            out_x = int(w * self._trim_out_ms / self._dur_ms)
-            if in_x > 0:
-                p.drawRect(0, 0, in_x, h)
-            if out_x < w:
-                p.drawRect(out_x, 0, w - out_x, h)
-
-        # playhead
-        if self._dur_ms > 0:
-            px = int(w * self._pos_ms / self._dur_ms)
-            p.setPen(QPen(QColor(255, 255, 255, 210), 1))
-            p.drawLine(px, 0, px, h)
+        # The selection dim and the playhead are drawn once across every row
+        # by the player's timeline overlay (player._TimelineOverlay).
 
         # hover guide
         if self._hover_x >= 0 and not self._dragging:
@@ -291,7 +239,6 @@ class _WaveformView(QWidget):
 
 class _AudioTrackLane(QWidget):
     keep_changed = pyqtSignal(int, bool)   # audio_index, kept
-    solo_changed = pyqtSignal(int, bool)   # audio_index, active
     seek         = pyqtSignal(int)         # ms
 
     def __init__(self, track: dict) -> None:
@@ -309,27 +256,50 @@ class _AudioTrackLane(QWidget):
         lay.addWidget(self._keep, 0, Qt.AlignmentFlag.AlignVCenter)
 
         # Label column
-        info = QVBoxLayout(); info.setSpacing(0); info.setContentsMargins(0, 0, 0, 0)
-        title = QLabel(track.get("title") or f"Track {self._ai + 1}")
-        title.setStyleSheet(
-            f"color: rgba(255,255,255,210); font-size: 12px; font-weight: 600; "
-            f"background: transparent; {_F}")
+        name = track.get("title") or f"Track {self._ai + 1}"
         ch = track.get("channels", 0)
-        meta = QLabel(f"{'stereo' if ch == 2 else (str(ch) + 'ch' if ch else '—')}")
-        meta.setStyleSheet(
-            f"color: rgba(255,255,255,90); font-size: 10px; background: transparent; {_F}")
-        info.addWidget(title)
-        info.addWidget(meta)
-        wrap = QWidget(); wrap.setFixedWidth(118); wrap.setLayout(info)
+        kind = "stereo" if ch == 2 else ("mono" if ch == 1 else (f"{ch} ch" if ch else ""))
+        # What OBS routed here ("Discord") leads; the stream name and layout
+        # drop to a faint second line.  Without OBS names: one line as before.
+        source = (track.get("source") or "").strip()
+        meta = " · ".join(x for x in (name, kind) if x)
+        wrap = QWidget(); wrap.setFixedWidth(118)
+        info = QVBoxLayout(wrap); info.setContentsMargins(0, 0, 0, 0); info.setSpacing(0)
+        info.addStretch(1)
+        if source:
+            title = QLabel()
+            title.setStyleSheet(
+                f"color: rgba(242,244,245,230); font-size: 12.5px; background: transparent; {_F}")
+            title.ensurePolished()      # stylesheet font before measuring
+            title.setText(title.fontMetrics().elidedText(_short(source), Qt.TextElideMode.ElideRight, 118))
+            sub = QLabel()
+            sub.setStyleSheet(f"color: #7F8790; font-size: 11px; background: transparent; {_F}")
+            sub.ensurePolished()
+            sub.setText(sub.fontMetrics().elidedText(meta, Qt.TextElideMode.ElideRight, 118))
+            info.addWidget(title)
+            info.addWidget(sub)
+            wrap.setToolTip(f"{source}\n{meta}")
+        else:
+            title = QLabel(f"{name}" + (f" <span style='color:#7F8790'>· {kind}</span>" if kind else ""))
+            title.setTextFormat(Qt.TextFormat.RichText)
+            title.setStyleSheet(
+                f"color: rgba(242,244,245,230); font-size: 12.5px; background: transparent; {_F}")
+            info.addWidget(title)
+            wrap.setToolTip(name)
+        info.addStretch(1)
         lay.addWidget(wrap, 0)
 
         self._wave = _WaveformView()
         self._wave.seek.connect(self.seek)
         lay.addWidget(self._wave, 1)
 
-        self._solo = _SoloBtn()
-        self._solo.toggled.connect(lambda v: self.solo_changed.emit(self._ai, v))
-        lay.addWidget(self._solo, 0, Qt.AlignmentFlag.AlignVCenter)
+        # Right gutter: 30 + the 10 px layout spacing + 2 px margin = the 42 px
+        # the filmstrip row keeps (player._TL_TAIL_W + _RS_PAD), so every row
+        # of the timeline shares one time axis.  The player narrows it by the
+        # list's scrollbar width when there are more lanes than fit.
+        self._tail = QWidget()
+        self._tail.setFixedWidth(30)
+        lay.addWidget(self._tail)
 
     # ── delegated API ─────────────────────────────────────────────────────────
     @property
@@ -347,12 +317,8 @@ class _AudioTrackLane(QWidget):
         # used to lock the last remaining kept track so it can't be unchecked
         self._keep.setEnabled(enabled)
 
-    def set_solo_active(self, v: bool) -> None:
-        self._solo.set_active(v)
-
-    def set_listen_enabled(self, v: bool) -> None:
-        # excluded tracks are silent in the preview -> their listen button is disabled
-        self._solo.setEnabled(v)
+    def set_tail(self, width: int) -> None:
+        self._tail.setFixedWidth(max(0, width))
 
     def set_peaks(self, peaks: list[float]) -> None:
         self._wave.set_peaks(peaks)

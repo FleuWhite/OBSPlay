@@ -62,7 +62,14 @@ def set_enabled(enabled: bool) -> bool:
 
 
 def repair_command_if_enabled() -> bool:
-    """Move a legacy pythonw/source Run entry to the installed executable."""
+    """Move a legacy pythonw/source Run entry to the installed executable.
+
+    Only a packaged build repairs: a source run used to point the entry back
+    at pythonw + obsplay.py, so autostart flipped between the source tree and
+    whatever build ran last (once a stale dist/ build from days earlier).
+    """
+    if not paths.is_packaged():
+        return True
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
             value, _ = winreg.QueryValueEx(key, _VALUE_NAME)

@@ -1,43 +1,52 @@
 """
-QuickMenuWidget — NVIDIA APP-style full-height side panel.
+QuickMenuWidget — full-height side panel, the overlay's front door.
 
-Slides in from the right edge of the screen. Monochrome palette,
-row-based layout matching NVIDIA APP's aesthetic.
+Slides in from the right edge over a dimmed screen.  Top to bottom: the
+Instant Replay card (what Save will keep, Save, hold-to-disable), the record
+card, quick actions, the three most recent clips and the library meter.
 """
 from __future__ import annotations
 
 import ctypes
+import math
 import os
+import shutil
 import time
 
 from PyQt6.QtCore import (
-    Qt, QPropertyAnimation, QEasingCurve, QTimer, QPoint, QEvent, QRectF,
-    pyqtSignal,
+    Qt, QEasingCurve, QTimer, QPoint, QRect, QSize,
+    QEvent, QRectF, QElapsedTimer, pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QPainter, QColor, QBrush, QPen, QPainterPath, QFont, QPixmap,
+    QPainter, QColor, QBrush, QPen, QPainterPath, QFont, QFontMetrics, QPixmap,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QPushButton, QStackedWidget,
-    QVBoxLayout, QWidget,
+    QApplication, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from modules.gallery import scanner as _scanner
 from modules.gallery import thumbnailer as _thumbnailer
 from modules.gallery.dnd import drag_threshold, start_video_drag
-from modules.gallery.panel import _draw_image_glyph, show_tile_context_menu
+from modules.gallery.panel import (
+    _draw_image_glyph, _draw_preview_selection, show_tile_context_menu,
+)
+from ui import anim, glyphs, tokens as T, zoom
+from ui.backdrop import Backdrop as _Backdrop, IN_MS as _IN_MS, OUT_MS as _OUT_MS
 
-# ---------------------------------------------------------------------------
-# Palette  (NVIDIA APP — dark charcoal, no colour accents)
-# ---------------------------------------------------------------------------
+_W        = QFont.Weight
+_WIDTH    = 440
+_PAD      = 24
+_HOLD_MS  = 1200         # how long "Hold to disable" must be held
 
-_C_BG    = QColor(38,  38,  38,  255)   # #262626
-_C_HOVER = QColor(255, 255, 255, 14)
-_C_SEP   = QColor(255, 255, 255, 20)
-
-_F       = "font-family: 'Segoe UI', sans-serif;"
-_WIDTH   = 420
-_ANIM_MS = 250
+# Motion, after the mockup.  Its cubic-bezier(.16,1,.3,1) is exactly
+# easeOutExpo; CSS `ease` on the short control transitions reads as OutCubic.
+_EXPO       = QEasingCurve.Type.OutExpo
+_HOVER_MS   = 200        # background / border colour transition
+_PRESS_MS   = 140        # lift and press-scale transition
+_BLEED      = 1          # px above and below a button's body: room for the lift
+_PRESS_SCALE = 0.97
+_RISE_MS, _RISE_DY, _RISE_DELAY, _RISE_STAGGER = 700, 16, 100, 70
 
 # ---------------------------------------------------------------------------
 # Win32
@@ -57,76 +66,6 @@ def _apply_flags(hwnd: int) -> None:
         ctypes.windll.user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex)
     except Exception:
         pass
-
-
-# ---------------------------------------------------------------------------
-# Backdrop
-# ---------------------------------------------------------------------------
-
-class _Backdrop(QWidget):
-    """Nearly-invisible full-screen window placed behind the menu panel.
-
-    Without WS_EX_TRANSPARENT the window intercepts WM_SETCURSOR for the
-    entire screen, so Qt can show the arrow cursor everywhere while the menu
-    is open — not just over the 420 px panel.  alpha=1 (1/255) is invisible
-    to the eye but non-zero, which keeps hit-testing alive.
-    Clicking anywhere outside the panel closes the menu.
-    """
-
-    def __init__(self, on_click) -> None:
-        super().__init__(None)
-        self._on_click = on_click
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setCursor(Qt.CursorShape.ArrowCursor)
-
-    def show_on(self, geometry) -> None:
-        self.setGeometry(geometry)
-        self.show()
-        try:
-            hwnd = int(self.winId())
-            u = ctypes.windll.user32
-            ex = u.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-            # LAYERED + TOOLWINDOW + NOACTIVATE — deliberately NO WS_EX_TRANSPARENT
-            ex |= _WS_EX_LAYERED | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE
-            ex &= ~_WS_EX_TRANSPARENT
-            u.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex)
-        except Exception:
-            pass
-
-    def set_passthrough(self, on: bool) -> None:
-        """Temporarily make the backdrop click-through so it stops intercepting
-        WindowFromPoint hit-tests during an external drag operation — otherwise
-        every drop target shows the 'blocked' cursor because the OS sees the
-        backdrop on top of them."""
-        if not self.isVisible():
-            return
-        try:
-            hwnd = int(self.winId())
-            u = ctypes.windll.user32
-            ex = u.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-            if on:
-                ex |= _WS_EX_TRANSPARENT
-            else:
-                ex &= ~_WS_EX_TRANSPARENT
-            u.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex)
-        except Exception:
-            pass
-
-    def paintEvent(self, _) -> None:
-        p = QPainter(self)
-        # alpha=1: invisible to the eye, but non-zero keeps hit-testing alive
-        p.fillRect(self.rect(), QColor(0, 0, 0, 1))
-        p.end()
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._on_click()
 
 
 _IDC_ARROW = 32512  # standard arrow cursor resource ID
@@ -172,134 +111,974 @@ def _restore_cursor(extra: int) -> None:
 # Compress progress arc helper (shared by strip thumbs and panel tiles)
 # ---------------------------------------------------------------------------
 
-def _draw_compress_arc(p: "QPainter", w: int, h: int, pct: int) -> None:
-    from PyQt6.QtCore import QRectF
-    cx, cy, r = w // 2, h // 2, 18
-    # Dark semi-transparent overlay
-    p.setBrush(QBrush(QColor(0, 0, 0, 150)))
+def _draw_compress_arc(p: "QPainter", w: int, h: int, pct: int,
+                       radius: float = 10) -> None:
+    cx, cy, r = w / 2, h / 2, 15.0
+    p.setBrush(QBrush(QColor(12, 14, 17, 205)))
     p.setPen(Qt.PenStyle.NoPen)
-    p.drawRoundedRect(QRectF(0, 0, w, h), 4, 4)
-    # Track ring
-    track_pen = QPen(QColor(255, 255, 255, 35), 3, Qt.PenStyle.SolidLine,
-                     Qt.PenCapStyle.RoundCap)
-    p.setPen(track_pen)
+    p.drawRoundedRect(QRectF(0, 0, w, h), radius, radius)
+    ring = QRectF(cx - r - 18, cy - r, r * 2, r * 2)
+    p.setPen(QPen(T.white(26), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawEllipse(cx - r, cy - r, r * 2, r * 2)
-    # Progress arc
+    p.drawEllipse(ring)
     if pct > 0:
-        arc_pen = QPen(QColor(76, 175, 80, 230), 3, Qt.PenStyle.SolidLine,
-                       Qt.PenCapStyle.RoundCap)
-        p.setPen(arc_pen)
-        span = -int(pct / 100 * 360 * 16)
-        p.drawArc(cx - r, cy - r, r * 2, r * 2, 90 * 16, span)
-    # Percentage text
+        p.setPen(QPen(T.qc(T.LIME), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(ring, 90 * 16, -int(pct / 100 * 360 * 16))
+    p.setFont(T.font(12, _W.Medium, mono=True))
+    p.setPen(T.qc(T.LIME))
     label = f"{pct}%" if pct >= 0 else "…"
-    font = QFont("Segoe UI", 8)
-    font.setWeight(QFont.Weight.Medium)
-    p.setFont(font)
-    p.setPen(QPen(QColor(255, 255, 255, 220)))
-    p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, label)
+    p.drawText(QRectF(ring.right() + 8, 0, w - ring.right() - 8, h),
+               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
 
 
 # ---------------------------------------------------------------------------
-# Icon — minimal QPainter-drawn, 22×22
+# Small building blocks
 # ---------------------------------------------------------------------------
 
-class _Icon(QWidget):
-    _S = 22
+def _label(text: str, px: float, color: str, weight: int = 400,
+           mono: bool = False, extra: str = "") -> QLabel:
+    lbl = QLabel(text)
+    lbl.setStyleSheet(
+        f"color: {color}; background: transparent; {T.css_font(px, weight, mono)} {extra}")
+    return lbl
 
-    def __init__(self, kind: str) -> None:
+
+def _pretty_keys(hotkey: str) -> list[str]:
+    names = {"ctrl": "Ctrl", "control": "Ctrl", "alt": "Alt", "shift": "Shift",
+             "win": "Win", "super": "Win", "space": "Space", "esc": "Esc"}
+    out = []
+    for part in (hotkey or "").split("+"):
+        part = part.strip()
+        if not part:
+            continue
+        out.append(names.get(part.lower(), part.upper() if len(part) <= 3 else part.title()))
+    return out
+
+
+def _mix(a: QColor, b: QColor, t: float) -> QColor:
+    """Colour ``t`` of the way from ``a`` to ``b`` (alpha included)."""
+    t = max(0.0, min(1.0, t))
+    return QColor(round(a.red() + (b.red() - a.red()) * t),
+                  round(a.green() + (b.green() - a.green()) * t),
+                  round(a.blue() + (b.blue() - a.blue()) * t),
+                  round(a.alpha() + (b.alpha() - a.alpha()) * t))
+
+
+def _apply_motion(p: QPainter, body: QRectF, hover: float, press: float,
+                  lift: float = 1.0) -> None:
+    """The mockup's ``.btn``: hover lifts ``lift`` px, press settles back
+    down and scales to .97 around the centre."""
+    dy = -lift * hover * (1.0 - press)
+    s = 1.0 - (1.0 - _PRESS_SCALE) * press
+    if dy == 0.0 and s == 1.0:
+        return
+    c = body.center()
+    p.translate(c.x(), c.y() + dy)
+    p.scale(s, s)
+    p.translate(-c.x(), -c.y())
+
+
+class _Keys:
+    """A hotkey drawn as keycaps — measured and painted by whoever hosts it,
+    so a button can move and scale its keycaps together with its body.
+    ``on_lime`` is the variant that sits inside a primary button."""
+
+    H = 22
+
+    def __init__(self, hotkey: str = "", on_lime: bool = False) -> None:
+        self.on_lime = on_lime
+        self.font = T.font(11, _W.Medium, mono=True)
+        self.keys: list[str] = []
+        self.width = 0
+        self.set(hotkey)
+
+    def set(self, hotkey: str) -> None:
+        self.keys = _pretty_keys(hotkey)
+        self.width = self._measure() if self.keys else 0
+
+    def _measure(self) -> int:
+        fm = QFontMetrics(self.font)
+        if self.on_lime:
+            return fm.horizontalAdvance(" ".join(self.keys)) + 12
+        return sum(fm.horizontalAdvance(k) + 12 for k in self.keys) + 4 * max(0, len(self.keys) - 1)
+
+    def paint(self, p: QPainter, x0: float, y0: float) -> None:
+        if not self.keys:
+            return
+        p.save()
+        p.setFont(self.font)
+        fm = p.fontMetrics()
+        if self.on_lime:
+            r = QRectF(x0, y0 + 1, self.width, self.H - 2)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(11, 13, 16, 32))
+            p.drawRoundedRect(r, 5, 5)
+            p.setPen(T.qc(T.ON_LIME))
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, " ".join(self.keys))
+        else:
+            x = x0
+            for k in self.keys:
+                w = fm.horizontalAdvance(k) + 12
+                r = QRectF(x + 0.5, y0 + 0.5, w - 1, self.H - 1)
+                p.setPen(QPen(T.white(32), 1))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRoundedRect(r, 5, 5)
+                p.setPen(T.qc(T.TEXT_DIM))
+                p.drawText(r, Qt.AlignmentFlag.AlignCenter, k)
+                x += w + 4
+        p.restore()
+
+
+class _KeyCaps(QWidget):
+    """Standalone keycaps (the menu hotkey in the header)."""
+
+    def __init__(self, hotkey: str = "", on_lime: bool = False) -> None:
         super().__init__()
-        self.setFixedSize(self._S, self._S)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self._kind   = kind
-        self._active = False
+        self._k = _Keys("", on_lime)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.set_keys(hotkey)
 
-    def set_active(self, v: bool) -> None:
-        if self._active != v:
-            self._active = v
-            self.update()
+    def set_keys(self, hotkey: str) -> None:
+        self._k.set(hotkey)
+        self.setVisible(bool(self._k.keys))
+        self.setFixedSize(max(1, self._k.width), _Keys.H)
+        self.update()
+
+    def paintEvent(self, _) -> None:
+        if not self._k.keys:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._k.paint(p, 0, 0)
+        p.end()
+
+
+class _Pressable(QWidget):
+    """Painted control that fires on release inside its rect — a misaimed
+    click is recoverable by sliding off before letting go.
+
+    Hover and press are eased values (``_hv``, ``_pv``) so colours fade and
+    the body lifts / presses in instead of snapping.  The widget is
+    ``_BLEED`` px taller than its body on each side so the 1 px hover lift
+    is not clipped; ``_body()`` is where the visible control sits.
+    """
+
+    clicked = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._hover = False
+        self._down = False
+        self._hv = anim.Hover(self, _HOVER_MS)
+        self._pv = anim.Hover(self, _PRESS_MS)
+
+    def set_body_height(self, h: int) -> None:
+        self.setFixedHeight(h + 2 * _BLEED)
+
+    def _body(self) -> QRectF:
+        return QRectF(0, _BLEED, self.width(), self.height() - 2 * _BLEED)
+
+    def _motion(self, p: QPainter) -> None:
+        _apply_motion(p, self._body(), self._hv.v, self._pv.v)
+
+    def enterEvent(self, _) -> None:
+        self._hover = True
+        self._hv.to(1.0)
+
+    def leaveEvent(self, _) -> None:
+        self._hover = False
+        self._hv.to(0.0)
+
+    def hideEvent(self, _) -> None:
+        # No hover tween may survive the menu closing under the cursor.
+        self._hover = self._down = False
+        self._hv.set(0.0)
+        self._pv.set(0.0)
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._down = True
+            self._pv.to(1.0)
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        was, self._down = self._down, False
+        self._pv.to(0.0)
+        if was and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+
+
+class _IconButton(_Pressable):
+    def __init__(self, glyph: str, size: int = 44, label: str = "") -> None:
+        super().__init__()
+        self._glyph = glyph
+        self.setFixedSize(size, size + 2 * _BLEED)
+        self.setAccessibleName(label)
+        self.setToolTip(label)
 
     def paintEvent(self, _) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        a   = 215 if self._active else 155
-        pen = QPen(QColor(255, 255, 255, a), 1.5,
-                   Qt.PenStyle.SolidLine,
-                   Qt.PenCapStyle.RoundCap,
-                   Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
+        self._motion(p)
+        body = self._body()
+        hv, pv = self._hv.v, self._pv.v
+        if hv > 0.0:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(T.white(round(hv * (22 + 12 * pv))))
+            p.drawRoundedRect(body, 12, 12)
+        s = 18
+        glyphs.draw(p, self._glyph,
+                    QRectF(body.x() + (body.width() - s) / 2,
+                           body.y() + (body.height() - s) / 2, s, s),
+                    _mix(T.qc(T.TEXT_DIM), T.qc(T.TEXT), hv), 2.0)
+        p.end()
+
+
+class _PrimaryButton(_Pressable):
+    """Lime button.  ``busy`` runs a sweep across it; ``done`` shows a tick."""
+
+    _POP_MS = 500
+
+    def __init__(self, text: str, hotkey: str = "", height: int = 52) -> None:
+        super().__init__()
+        self._text = text
+        self._state = "idle"          # idle | busy | done
+        self._busy_text = self._done_text = text
+        self.set_body_height(height)
+        self.setMinimumWidth(120)
+        self.setAccessibleName(text)
+        self._font = T.font(15, _W.DemiBold)
+        self._keys = _Keys(hotkey, on_lime=True)
+        self._sweep = anim.precise_timer(self)
+        self._sweep.timeout.connect(self.update)
+        self._t0 = time.monotonic()
+        # "done" tick pop: scale .6 -> 1.12 -> 1 with a fade-in (mockup @pop)
+        self._pop_t = 1.0
+        self._pop_tw = None
+        self._pop_curve = QEasingCurve(_EXPO)
+
+    def set_hotkey(self, hotkey: str) -> None:
+        self._keys.set(hotkey)
+        self.update()
+
+    def set_texts(self, busy: str, done: str) -> None:
+        self._busy_text, self._done_text = busy, done
+
+    def set_state(self, state: str) -> None:
+        prev, self._state = self._state, state
+        if state == "busy":
+            self._t0 = time.monotonic()
+            if self.isVisible():
+                self._sweep.start()
+        else:
+            self._sweep.stop()
+        if self._pop_tw is not None:
+            self._pop_tw.stop()
+            self._pop_tw = None
+        self._pop_t = 1.0
+        if state == "done" and prev != "done" and self.isVisible():
+            self._pop_t = 0.0
+
+            def step(t: float) -> None:
+                self._pop_t = t
+                self.update()
+            self._pop_tw = anim.tween(self._POP_MS, step, QEasingCurve.Type.Linear)
+        self.update()
+
+    def state(self) -> str:
+        return self._state
+
+    # The sweep is per-frame work: only while the button is on screen.
+    def showEvent(self, _) -> None:
+        if self._state == "busy":
+            self._sweep.start()
+
+    def hideEvent(self, e) -> None:
+        super().hideEvent(e)
+        self._sweep.stop()
+        if self._pop_tw is not None:
+            self._pop_tw.stop()
+            self._pop_tw = None
+        self._pop_t = 1.0
+
+    def _keys_shown(self) -> bool:
+        return self._state == "idle" and bool(self._keys.keys)
+
+    def _pop(self) -> tuple[float, float]:
+        """(scale, opacity) of the done tick."""
+        t = self._pop_t
+        if t >= 1.0:
+            return 1.0, 1.0
+        if t < 0.6:
+            k = self._pop_curve.valueForProgress(t / 0.6)
+            return 0.6 + 0.52 * k, k
+        k = self._pop_curve.valueForProgress((t - 0.6) / 0.4)
+        return 1.12 - 0.12 * k, 1.0
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._motion(p)
+        r = self._body()
+        path = QPainterPath()
+        path.addRoundedRect(r, T.RADIUS_CTRL, T.RADIUS_CTRL)
+        hv = self._hv.v if self._state == "idle" else 0.0
+        bg = _mix(T.qc(T.LIME), T.qc(T.LIME_HOVER), hv)
+        if self._pv.v > 0.0:
+            bg = _mix(bg, bg.darker(108), self._pv.v)
+        p.fillPath(path, bg)
+
+        if self._state == "busy":
+            p.save()
+            p.setClipPath(path)
+            span = r.width() * 0.28
+            t = ((time.monotonic() - self._t0) / 0.9) % 1.0
+            x = -span + t * (r.width() + span * 2)
+            p.fillRect(QRectF(x, r.top(), span, r.height()), QColor(255, 255, 255, 95))
+            p.restore()
+
+        p.setFont(self._font)
+        p.setPen(T.qc(T.ON_LIME))
+        fm = QFontMetrics(self._font)
+        if self._state == "idle":
+            tw = fm.horizontalAdvance(self._text)
+            kw = self._keys.width + 10 if self._keys_shown() else 0
+            x0 = (r.width() - tw - kw) / 2
+            p.drawText(QRectF(x0, r.top(), tw + 2, r.height()),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                       self._text)
+            if kw:
+                self._keys.paint(p, int(x0 + tw + 10),
+                                 int(r.top() + (r.height() - _Keys.H) // 2))
+        elif self._state == "busy":
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, self._busy_text)
+        else:
+            tw = fm.horizontalAdvance(self._done_text)
+            x0 = (r.width() - tw - 26) / 2
+            tick = QRectF(x0, r.top() + (r.height() - 18) / 2, 18, 18)
+            s, a = self._pop()
+            p.save()
+            if s != 1.0 or a != 1.0:
+                c = tick.center()
+                p.translate(c)
+                p.scale(s, s)
+                p.translate(-c)
+                p.setOpacity(a)
+            glyphs.draw(p, "check", tick, T.qc(T.ON_LIME), 2.6)
+            p.restore()
+            p.drawText(QRectF(x0 + 26, r.top(), tw + 2, r.height()),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                       self._done_text)
+        p.end()
+
+
+class _GhostButton(_Pressable):
+    """Outlined button.  Text and keycaps are painted, not child widgets, so
+    they lift and press-scale together with the body."""
+
+    _ML, _MR, _GAP = 16, 14, 8
+
+    def __init__(self, text: str, hotkey: str = "", height: int = 44,
+                 radius: float = 12, px: float = 13) -> None:
+        super().__init__()
+        self._text = text
+        self._radius = radius
+        self._font = T.font(px, _W.Medium)
+        self._keys = _Keys(hotkey)
+        self.set_body_height(height)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName(text)
+
+    def set_text(self, text: str) -> None:
+        if text == self._text:
+            return
+        self._text = text
+        self.setAccessibleName(text)
+        self.updateGeometry()
+        self.update()
+
+    def set_hotkey(self, hotkey: str) -> None:
+        self._keys.set(hotkey)
+        self.updateGeometry()
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        w = self._ML + QFontMetrics(self._font).horizontalAdvance(self._text) + self._MR
+        if self._keys.keys:
+            w += self._GAP + self._keys.width
+        return QSize(w, self.height())
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._motion(p)
+        body = self._body()
+        hv, pv = self._hv.v, self._pv.v
+        r = body.adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setBrush(T.white(round(13 + 13 * hv + 10 * pv)))
+        p.setPen(QPen(T.white(round(30 + 16 * hv)), 1))
+        p.drawRoundedRect(r, self._radius, self._radius)
+        p.setFont(self._font)
+        p.setPen(T.qc(T.TEXT))
+        tw = QFontMetrics(self._font).horizontalAdvance(self._text)
+        p.drawText(QRectF(self._ML, body.top(), tw + 2, body.height()),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._text)
+        if self._keys.keys:
+            self._keys.paint(p, self._ML + tw + self._GAP,
+                             int(body.top() + (body.height() - _Keys.H) // 2))
+        p.end()
+
+
+class _HoldButton(QWidget):
+    """Destructive action that needs a sustained press.
+
+    The fill grows while the button is held; letting go, sliding off or the
+    menu closing before it is full cancels and the fill drains back.  A
+    single click — or a double one — can no longer throw the buffer away,
+    which is the whole point: losing the buffer is silent and unrecoverable.
+    """
+
+    held = pyqtSignal()
+
+    def __init__(self, text: str, holding_text: str) -> None:
+        super().__init__()
+        self._text = text
+        self._holding_text = holding_text
+        self._progress = 0.0
+        self._holding = False
+        self._hover = False
+        self._clock = QElapsedTimer()
+        self._tick = anim.precise_timer(self)
+        self._tick.timeout.connect(self._step)
+        self._hv = anim.Hover(self, _HOVER_MS)
+        self._pv = anim.Hover(self, _PRESS_MS)
+        self._font = T.font(13, _W.Medium)
+        self.setFixedHeight(52 + 2 * _BLEED)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(text)
+        self.setToolTip(f"Hold for {_HOLD_MS / 1000:g} s")
+
+    def cancel(self) -> None:
+        self._pv.to(0.0)
+        if self._holding:
+            self._holding = False
+            self._tick.start()      # drain
+            self.update()
+
+    def enterEvent(self, _) -> None:
+        self._hover = True
+        self._hv.to(1.0)
+
+    def leaveEvent(self, _) -> None:
+        self._hover = False
+        self._hv.to(0.0)
+        self.cancel()
+
+    def hideEvent(self, _) -> None:
+        self._hover = False
+        self._hv.set(0.0)
+        self._pv.set(0.0)
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        self._holding = True
+        self._clock.start()
+        self._base = self._progress
+        self._tick.start()
+        self._pv.to(1.0)
+        self.update()
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.cancel()
+
+    def _step(self) -> None:
+        if self._holding:
+            self._progress = min(1.0, self._base + self._clock.elapsed() / _HOLD_MS)
+            if self._progress >= 1.0:
+                self._holding = False
+                self._tick.stop()
+                self._progress = 0.0
+                self.update()
+                self.held.emit()
+                return
+        else:
+            # drain in ~0.2 s whatever the frame rate
+            self._progress = max(0.0, self._progress - anim.frame_ms() / 200.0)
+            if self._progress <= 0.0:
+                self._tick.stop()
+        self.update()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        body = QRectF(0, _BLEED, self.width(), self.height() - 2 * _BLEED)
+        _apply_motion(p, body, self._hv.v, self._pv.v)
+        hv = self._hv.v
+        r = body.adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(r, T.RADIUS_CTRL, T.RADIUS_CTRL)
+        p.fillPath(path, T.white(round(13 + 13 * hv)))
+        if self._progress > 0:
+            p.save()
+            p.setClipPath(path)
+            p.fillRect(QRectF(body.left(), body.top(), r.width() * self._progress, r.height()),
+                       T.qc(T.CORAL, 84))
+            p.restore()
+        p.setPen(QPen(T.white(round(30 + 16 * hv)), 1))
+        p.drawPath(path)
+        p.setFont(self._font)
+        p.setPen(T.qc(T.TEXT))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter,
+                   self._holding_text if self._holding else self._text)
+        p.end()
+
+
+class _StateChip(QWidget):
+    """LIVE (pulsing) / OFF pill next to the card title."""
+
+    def __init__(self, clock) -> None:
+        super().__init__()
+        self._live = False
+        self._clock = clock
+        self.setFixedSize(58, 22)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def set_live(self, live: bool) -> None:
+        self._live = live
+        self.setFixedWidth(58 if live else 42)
+        self.update()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setFont(T.font(11, _W.DemiBold))
+        if self._live:
+            p.setBrush(T.qc(T.LIME, 31))
+            p.drawRoundedRect(r, 11, 11)
+            # ping: an expanding, fading ring around the dot every 1.6 s
+            ph = (self._clock() % 1.6) / 1.6
+            c = r.left() + 11
+            p.setBrush(T.qc(T.LIME, int(150 * (1 - ph))))
+            rad = 3.5 + 5 * ph
+            p.drawEllipse(QRectF(c - rad, 11 - rad, rad * 2, rad * 2))
+            p.setBrush(T.qc(T.LIME))
+            p.drawEllipse(QRectF(c - 3.5, 7.5, 7, 7))
+            p.setPen(T.qc(T.LIME))
+            p.drawText(r.adjusted(20, 0, 0, 0),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "LIVE")
+        else:
+            p.setBrush(T.white(18))
+            p.drawRoundedRect(r, 11, 11)
+            p.setPen(T.qc(T.TEXT_DIM))
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, "OFF")
+        p.end()
+
+
+class _BufferBar(QWidget):
+    """What Save will keep: a strip of the last N minutes ending at "now".
+
+    The fill grows leftwards from "now" as the buffer accumulates and the
+    stripes drift left — old footage falls off the far end.  Ticks split the
+    configured length into thirds.
+    """
+
+    _BAR_H = 44
+
+    def __init__(self, clock) -> None:
+        super().__init__()
+        self._clock = clock
+        self._active = False
+        self._kept = 0.0
+        self._max = 300.0
+        self._frac = 0.0          # fill width actually drawn (0..1)
+        self._frac_tw = None
+        self.setFixedHeight(self._BAR_H + 22)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def set_values(self, active: bool, kept_s: float, max_s: float,
+                   animate: bool = False) -> None:
+        """``animate`` eases the fill to its new width over 1 s, linear —
+        the mockup's ``transition: width 1s linear``.  With the 1 s refresh
+        tick that turns the per-second steps into continuous growth."""
+        self._active, self._kept, self._max = active, kept_s, max(1.0, max_s)
+        target = max(0.0, min(1.0, kept_s / self._max)) if active else 0.0
+        if self._frac_tw is not None:
+            self._frac_tw.stop()
+            self._frac_tw = None
+        if (animate and active and self.isVisible()
+                and abs(target - self._frac) > 1e-4):
+            start = self._frac
+
+            def step(p: float) -> None:
+                self._frac = anim.lerp(start, target, p)
+                self.update()
+            self._frac_tw = anim.tween(1000, step, QEasingCurve.Type.Linear)
+        else:
+            self._frac = target
+        self.update()
+
+    def settle(self) -> None:
+        """Jump the fill to where it is heading (the menu is going away)."""
+        if self._frac_tw is not None:
+            self._frac_tw.stop()
+            self._frac_tw = None
+        self._frac = (max(0.0, min(1.0, self._kept / self._max))
+                      if self._active else 0.0)
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = float(self.width())
+        bar = QRectF(0.5, 0.5, w - 1, self._BAR_H - 1)
+        track = QPainterPath()
+        track.addRoundedRect(bar, 12, 12)
+        p.fillPath(track, T.white(9))
+        p.setPen(QPen(T.white(16), 1))
+        p.drawPath(track)
+        if self._active:
+            p.setPen(QPen(T.white(18), 1))
+            for k in (1, 2):
+                x = round(w * k / 3) + 0.5
+                p.drawLine(QRectF(x, 1, 0, self._BAR_H - 2).topLeft(),
+                           QRectF(x, 1, 0, self._BAR_H - 2).bottomLeft())
+        if self._active:
+            frac = self._frac
+            fill = QRectF(w - w * frac, 0, w * frac, self._BAR_H)
+            p.save()
+            p.setClipPath(track)
+            p.setClipRect(fill, Qt.ClipOperation.IntersectClip)
+            p.fillRect(fill, T.qc(T.LIME, 36))
+            # stripes at -45°, drifting left 12 px every 0.7 s
+            off = (self._clock() / 0.7 * 12) % 12
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(T.qc(T.LIME, 56))
+            h = self._BAR_H
+            x = fill.left() - h - off
+            while x < fill.right() + 12:
+                stripe = QPainterPath()
+                stripe.moveTo(x, h)
+                stripe.lineTo(x + h, 0)
+                stripe.lineTo(x + h + 6, 0)
+                stripe.lineTo(x + 6, h)
+                stripe.closeSubpath()
+                p.drawPath(stripe)
+                x += 12
+            p.restore()
+            # "now" head with a slow glow
+            glow = 0.5 + 0.5 * math.sin(self._clock() / 1.4 * 2 * math.pi)
+            head = QRectF(w - 9, 7, 3, self._BAR_H - 14)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(T.qc(T.LIME, int(40 + 60 * glow)))
+            p.drawRoundedRect(head.adjusted(-3, -2, 3, 2), 4, 4)
+            p.setBrush(T.qc(T.LIME))
+            p.drawRoundedRect(head, 1.5, 1.5)
+        else:
+            p.setFont(T.font(12))
+            p.setPen(T.qc(T.TEXT_FAINT))
+            p.drawText(bar, Qt.AlignmentFlag.AlignCenter, "Nothing is being kept")
+
+        # time axis
+        p.setFont(T.font(11, mono=True))
+        y = QRectF(0, self._BAR_H + 5, w, 16)
+        m = self._max
+        marks = (("−" + T.fmt_clock(m), 0.0), ("−" + T.fmt_clock(m * 2 / 3), 1 / 3),
+                 ("−" + T.fmt_clock(m / 3), 2 / 3))
+        p.setPen(T.qc(T.TEXT_FAINT))
+        for text, frac in marks:
+            if frac == 0.0:
+                p.drawText(y, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, text)
+            else:
+                cx = w * frac
+                p.drawText(QRectF(cx - 40, y.top(), 80, 16),
+                           Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, text)
+        p.setPen(T.qc(T.LIME if self._active else T.TEXT_FAINT))
+        p.drawText(y, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop, "now")
+        p.end()
+
+
+class _Card(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setBrush(T.qc(T.SURFACE))
+        p.setPen(QPen(T.white(18), 1))
+        p.drawRoundedRect(r, T.RADIUS_CARD, T.RADIUS_CARD)
+        p.end()
+
+
+class _RecDot(QWidget):
+    """Coral ring with a dot that squares up and pings while recording."""
+
+    def __init__(self, clock) -> None:
+        super().__init__()
+        self._clock = clock
+        self._rec = False
+        self._paused = False
+        # 0 = circle (radius 8), 1 = rounded square (radius 3); eased over
+        # .3 s like the mockup's `transition: border-radius .3s ease`
+        self._sq = anim.Hover(self, 300)
+        self.setFixedSize(44, 44)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def set_state(self, rec: bool, paused: bool, animate: bool = False) -> None:
+        self._rec, self._paused = rec, paused
+        target = 1.0 if rec else 0.0
+        if animate and self.isVisible():
+            self._sq.to(target)
+        else:
+            self._sq.set(target)
+        self.update()
+
+    def hideEvent(self, _) -> None:
+        self._sq.set(1.0 if self._rec else 0.0)
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        col = T.qc(T.AMBER if self._paused else T.CORAL)
+        c = QRectF(2, 2, 40, 40)
+        if self._rec and not self._paused:
+            ph = (self._clock() % 1.6) / 1.6
+            p.setPen(QPen(T.qc(T.CORAL, int(140 * (1 - ph))), 1.5 + 2 * ph))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(c.adjusted(-ph * 3, -ph * 3, ph * 3, ph * 3))
+        p.setPen(QPen(col, 2))
         p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(c.adjusted(1, 1, -1, -1))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        if self._paused:
+            p.drawRoundedRect(QRectF(16, 15, 4, 14), 1, 1)
+            p.drawRoundedRect(QRectF(24, 15, 4, 14), 1, 1)
+        else:
+            rad = 8 - 5 * self._sq.v
+            p.drawRoundedRect(QRectF(14, 14, 16, 16), rad, rad)
+        p.end()
 
-        if self._kind == "record":
-            # Camera body (left part) + viewfinder notch (right triangle)
-            p.drawRoundedRect(1, 7, 13, 9, 2, 2)       # body: (1,7)→(14,16)
-            p.drawLine(14, 9,  21, 7)                   # notch top
-            p.drawLine(21, 7,  21, 16)                  # notch right
-            p.drawLine(21, 16, 14, 14)                  # notch bottom
 
-        elif self._kind == "replay":
-            from PyQt6.QtCore import QRectF
-            # Arc: 45° → 315° (clockwise on screen), centre (11,11) r=9
-            p.drawArc(QRectF(2, 2, 18, 18), 45 * 16, 270 * 16)
-            # Arc END is at 315° ≈ (17, 17); clockwise direction there = upper-right
-            # Barbs extend lower-left from tip so arrow points upper-right
-            p.drawLine(17, 17, 13, 18)
-            p.drawLine(17, 17, 15, 21)
+class _ActionTile(_Pressable):
+    def __init__(self, glyph: str, text: str) -> None:
+        super().__init__()
+        self._glyph, self._text = glyph, text
+        self._font = T.font(12)
+        # the icon's own 2 px lift: .25 s on the mockup's expo curve
+        self._icon = anim.Hover(self, 250, _EXPO)
+        self.set_body_height(76)
+        self.setAccessibleName(text)
 
-        elif self._kind == "save":
-            # Shaft runs all the way to the arrow tip so there's no gap
-            p.drawLine(11, 2, 11, 16)                   # shaft to tip
-            p.drawLine(6, 10, 11, 16)                   # left arm
-            p.drawLine(16, 10, 11, 16)                  # right arm
-            p.drawLine(3, 20, 19, 20)                   # tray
+    def enterEvent(self, e) -> None:
+        super().enterEvent(e)
+        self._icon.to(1.0)
 
-        elif self._kind == "folder":
-            path = QPainterPath()
-            path.moveTo(2, 10); path.lineTo(2, 7)       # tab: left side up
-            path.lineTo(8, 7);  path.lineTo(11, 10)     # tab: top + diagonal
-            p.drawPath(path)
-            p.drawRoundedRect(2, 10, 18, 10, 2, 2)      # body (matches tab bottom)
+    def leaveEvent(self, e) -> None:
+        super().leaveEvent(e)
+        self._icon.to(0.0)
 
+    def hideEvent(self, e) -> None:
+        super().hideEvent(e)
+        self._icon.set(0.0)
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._motion(p)
+        body = self._body()
+        hv = self._hv.v
+        r = body.adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setBrush(T.white(round(10 + 10 * hv)))
+        p.setPen(QPen(T.white(round(18 + 22 * hv)), 1))
+        p.drawRoundedRect(r, T.RADIUS_CTRL, T.RADIUS_CTRL)
+        glyphs.draw(p, self._glyph,
+                    QRectF(r.center().x() - 10, body.top() + 18 - 2 * self._icon.v, 20, 20),
+                    _mix(T.qc(T.TEXT_2), T.qc(T.TEXT), hv), 1.8)
+        p.setFont(self._font)
+        p.setPen(T.qc(T.TEXT_2))
+        p.drawText(QRectF(0, body.top() + 46, r.width(), 18),
+                   Qt.AlignmentFlag.AlignHCenter, self._text)
+        p.end()
+
+
+class _Logo(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(32, 32)
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(T.qc(T.LIME))
+        p.drawRoundedRect(QRectF(0, 0, 32, 32), 9, 9)
+        glyphs.draw(p, "logo", QRectF(7, 7, 18, 18), T.qc(T.ON_LIME), 2.4)
+        p.end()
+
+
+class _StatusDot(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self._on = False
+        self.setFixedSize(6, 6)
+
+    def set_on(self, on: bool) -> None:
+        self._on = on
+        self.update()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(T.qc(T.LIME) if self._on else T.qc(T.AMBER))
+        p.drawEllipse(QRectF(0, 0, 6, 6))
+        p.end()
+
+
+class _ClickLabel(QLabel):
+    clicked = pyqtSignal()
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._base = f"background: transparent; {T.css_font(12, 500)}"
+        self.setStyleSheet(f"color: {T.LIME}; {self._base}")
+
+    def enterEvent(self, _) -> None:
+        self.setStyleSheet(f"color: {T.LIME_HOVER}; {self._base}")
+
+    def leaveEvent(self, _) -> None:
+        self.setStyleSheet(f"color: {T.LIME}; {self._base}")
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+
+
+class _LibraryMeter(QWidget):
+    """Clips vs. what is left on the disk they live on."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._clips = 0
+        self._free = 0
+        self._drive = ""
+        self.setFixedHeight(42)
+
+    def set_values(self, clips_bytes: int, free_bytes: int, drive: str) -> None:
+        self._clips, self._free, self._drive = clips_bytes, free_bytes, drive
+        self.update()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = float(self.width())
+        p.setFont(T.font(12))
+        p.setPen(T.qc(T.TEXT_DIM))
+        p.drawText(QRectF(0, 0, w, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   "Library")
+        right = _scanner.fmt_size(self._clips) if self._clips else "—"
+        tail = (f"  ·  {_scanner.fmt_size(self._free)} free on {self._drive}"
+                if self._free else "")
+        p.setFont(T.font(12, mono=True))
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(tail)
+        p.setPen(T.qc(T.TEXT_FAINT))
+        p.drawText(QRectF(0, 0, w, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, tail)
+        p.setPen(T.qc(T.TEXT))
+        p.drawText(QRectF(0, 0, w - tw, 18),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, right)
+
+        bar = QRectF(0, 28, w, 6)
+        path = QPainterPath()
+        path.addRoundedRect(bar, 3, 3)
+        p.fillPath(path, T.white(18))
+        total = self._clips + self._free
+        if total > 0 and self._clips:
+            frac = self._clips / total
+            p.save()
+            p.setClipPath(path)
+            col = T.qc(T.AMBER) if self._free and self._free < 0.1 * total else T.qc(T.NEUTRAL_FILL)
+            p.fillRect(QRectF(0, 28, w * frac, 6), col)
+            p.restore()
         p.end()
 
 
 # ---------------------------------------------------------------------------
-# Gallery strip (horizontal thumbnail scroll embedded at top of panel)
+# Gallery strip — the three most recent clips
 # ---------------------------------------------------------------------------
 
-_STRIP_THUMB_W = 106
-_STRIP_THUMB_H = 60
-_STRIP_GAP     = 6
+_STRIP_THUMB_W = 124
+_STRIP_THUMB_H = 70
+_STRIP_GAP     = 10
 _STRIP_N       = 3   # visible thumbnails
-
+_THUMB_R       = 10
 
 _STRIP_HOVER_MS = 400    # dwell before the preview takes over
 _STRIP_SCRUB_MS = 450    # frame-to-frame step
 _STRIP_SCRUB_N  = 8
+_STRIP_LIFT     = 4      # px the thumb rises on hover (room kept above it)
+_STRIP_LIFT_MS  = 300
+_SCAN_PERIOD    = 1.2    # s per sweep of the hover light band
+_SCAN_W         = 0.24   # band width, fraction of the thumb
 
 
 def _draw_corner_text(p: QPainter, text: str, at: QRectF, left: bool) -> None:
     """Small pill of text over a thumbnail, anchored to a corner."""
-    font = QFont("Segoe UI", 8)
-    font.setWeight(QFont.Weight.Medium)
-    p.setFont(font)
+    p.setFont(T.font(10.5, _W.Medium, mono=True))
     fm = p.fontMetrics()
     tw, th = fm.horizontalAdvance(text), fm.height()
-    x = at.x() if left else at.right() - (tw + 8)
-    y = at.y() if left else at.y() - (th + 2)
-    p.setBrush(QBrush(QColor(0, 0, 0, 160)))
+    x = at.x() if left else at.right() - (tw + 10)
+    y = at.y() - (th + 2)
+    p.setBrush(QBrush(QColor(0, 0, 0, 168)))
     p.setPen(Qt.PenStyle.NoPen)
-    p.drawRoundedRect(QRectF(x, y, tw + 8, th + 2), 3, 3)
-    p.setPen(QPen(QColor(255, 255, 255, 220)))
-    p.drawText(int(x + 4), int(y + th - 1), text)
+    p.drawRoundedRect(QRectF(x, y, tw + 10, th + 2), 4, 4)
+    p.setPen(QPen(T.qc(T.TEXT)))
+    p.drawText(QRectF(x, y, tw + 10, th + 2), Qt.AlignmentFlag.AlignCenter, text)
 
 
 def _draw_image_badge(p: QPainter, at: QRectF) -> None:
-    p.setBrush(QBrush(QColor(0, 0, 0, 160)))
+    p.setBrush(QBrush(QColor(0, 0, 0, 168)))
     p.setPen(Qt.PenStyle.NoPen)
-    p.drawRoundedRect(at.adjusted(-3, -3, 3, 3), 3, 3)
+    p.drawRoundedRect(at.adjusted(-3, -3, 3, 3), 4, 4)
     _draw_image_glyph(p, at, alpha=225, width=1.1)
+
+
+def _ago(mtime: float) -> str:
+    d = max(0, time.time() - (mtime or 0))
+    if d < 60:
+        return "just now"
+    if d < 3600:
+        return f"{int(d // 60)} min ago"
+    if d < 86400:
+        return f"{int(d // 3600)} h ago"
+    days = int(d // 86400)
+    return "yesterday" if days == 1 else f"{days} days ago"
+
+
+def _caption(video: dict | None) -> str:
+    if not video:
+        return ""
+    if video.get("pending"):
+        return "Exporting…"
+    if video.get("kind", "video") == "image":
+        what = "Frame"
+    else:
+        what = video.get("game") or (
+            "Replay" if video.get("filename", "").lower().startswith("replay") else "Clip")
+    return f"{what} · {_ago(video.get('mtime', 0))}"
 
 
 class _StripThumb(QWidget):
@@ -308,8 +1087,15 @@ class _StripThumb(QWidget):
 
     def __init__(self, on_play, on_changed=None) -> None:
         super().__init__()
-        self.setFixedSize(_STRIP_THUMB_W, _STRIP_THUMB_H)
+        # _STRIP_LIFT px of headroom: the thumb rests at the bottom and rises
+        # into it on hover, so the lift is never clipped.
+        self.setFixedSize(_STRIP_THUMB_W, _STRIP_THUMB_H + _STRIP_LIFT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._lift = anim.Hover(self, _STRIP_LIFT_MS, _EXPO)
+        # The light band sweeping across the thumb — runs only while hovered.
+        self._scan = anim.precise_timer(self)
+        self._scan.timeout.connect(self.update)
+        self._scan_t0 = 0.0
         self._on_play      = on_play
         self._on_changed   = on_changed
         self._scaled: QPixmap | None = None   # PERF: scaled once, not per paint
@@ -327,6 +1113,7 @@ class _StripThumb(QWidget):
         self.frames_arrived.connect(self._on_frames)
         self._video:  dict | None = None
         self._hovered      = False
+        self._selected     = False
         self._compressing  = False
         self._compress_pct = -1
         self._press_pos: QPoint | None = None
@@ -338,6 +1125,12 @@ class _StripThumb(QWidget):
         self._scaled_src = None
         self._stop_preview()
         self.update()
+
+    def set_selected(self, selected: bool) -> None:
+        if self._selected != selected:
+            self._selected = selected
+            self.setAccessibleDescription("Open in preview" if selected else "")
+            self.update()
 
     def set_compress(self, active: bool, pct: int) -> None:
         self._compressing  = active
@@ -358,12 +1151,36 @@ class _StripThumb(QWidget):
         self._hovered = True
         if self._previewable():
             self._hover_timer.start()
+            _thumbnailer.prefetch_poster(self._video.get("path", ""))
+        if self._video:
+            self._lift.to(1.0)
+            self._scan_t0 = time.monotonic()
+            self._scan.start()
         self.update()
 
     def leaveEvent(self, _) -> None:
+        self._unhover()
+
+    def hideEvent(self, _) -> None:
+        # The menu can close under the cursor without a leave event.
+        self._unhover(snap=True)
+
+    def _unhover(self, snap: bool = False) -> None:
         self._hovered = False
         self._stop_preview()
+        self._scan.stop()
+        if snap:
+            self._lift.set(0.0)
+        else:
+            self._lift.to(0.0)
         self.update()
+
+    def _thumb_y(self) -> float:
+        return _STRIP_LIFT * (1.0 - self._lift.v)
+
+    def _thumb_global_rect(self, _w=None) -> QRect:
+        return QRect(self.mapToGlobal(QPoint(0, round(self._thumb_y()))),
+                     QSize(_STRIP_THUMB_W, _STRIP_THUMB_H))
 
     # ── hover scrub ──────────────────────────────────────────────────────────
 
@@ -432,8 +1249,7 @@ class _StripThumb(QWidget):
         finally:
             if setter:
                 setter(False)
-        self._hovered = False
-        self.update()
+        self._unhover()
 
     def mouseReleaseEvent(self, e) -> None:
         if e.button() != Qt.MouseButton.LeftButton:
@@ -441,6 +1257,8 @@ class _StripThumb(QWidget):
         was_click = (self._press_pos is not None) and not self._drag_started
         self._press_pos = None
         if was_click and self._video and self._on_play:
+            zoom.remember_origin(self, self._video.get("path", ""),
+                                 rect_fn=self._thumb_global_rect)
             self._on_play(self._video)
 
     def _preview_frame(self):
@@ -467,9 +1285,10 @@ class _StripThumb(QWidget):
     def paintEvent(self, _) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(0, self._thumb_y())
         rect = QRectF(0, 0, _STRIP_THUMB_W, _STRIP_THUMB_H)
         clip = QPainterPath()
-        clip.addRoundedRect(rect, 4, 4)
+        clip.addRoundedRect(rect, _THUMB_R, _THUMB_R)
 
         if self._video:
             src = self._preview_frame() or self._video.get("pixmap")
@@ -481,64 +1300,75 @@ class _StripThumb(QWidget):
                 p.drawPixmap(-sx, -sy, scaled)
                 p.setClipping(False)
             else:
-                p.setBrush(QBrush(QColor(22, 22, 22)))
-                p.setPen(Qt.PenStyle.NoPen)
-                p.drawPath(clip)
+                p.fillPath(clip, QColor(28, 32, 38))
 
-            is_image = self._kind() == "image"
-            pending  = bool(self._video.get("pending"))
+            # hover: a soft light band sweeping left -> right (mockup .scan)
+            if self._hovered and self._scan.isActive() and not self._compressing:
+                bw = _STRIP_THUMB_W * _SCAN_W
+                ph = ((time.monotonic() - self._scan_t0) / _SCAN_PERIOD) % 1.0
+                x = -1.2 * bw + ph * 5.4 * bw          # translateX(-120% -> 420%)
+                p.save()
+                p.setClipPath(clip)
+                p.fillRect(QRectF(x, 0, bw, _STRIP_THUMB_H), T.white(31))
+                p.restore()
 
             # A still has no duration to show — mark what it is instead.
-            if is_image:
-                _draw_image_badge(p, QRectF(4, 4, 15, 13))
-            else:
+            if self._kind() == "image":
+                _draw_image_badge(p, QRectF(8, _STRIP_THUMB_H - 21, 15, 13))
+            elif not self._video.get("pending"):
                 dur = self._video.get("duration_str", "")
                 if dur:
-                    _draw_corner_text(p, dur, QRectF(4, 4, 0, 0), left=True)
+                    _draw_corner_text(p, dur, QRectF(6, _STRIP_THUMB_H - 6, 0, 0), left=True)
 
-            size_b = self._video.get("size_bytes", 0)
-            if size_b and not pending:
-                _draw_corner_text(
-                    p, _scanner.fmt_size(size_b),
-                    QRectF(0, _STRIP_THUMB_H - 4, _STRIP_THUMB_W - 4, 0),
-                    left=False)
+            # hover scrub: a thin progress line along the bottom
+            if self._preview_frame() is not None and self._frames:
+                frac = (self._frame_i + 1) / len(self._frames)
+                p.fillRect(QRectF(0, _STRIP_THUMB_H - 3, _STRIP_THUMB_W * frac, 3), T.qc(T.LIME))
         else:
-            p.setBrush(QBrush(QColor(22, 22, 22)))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.drawPath(clip)
+            p.fillPath(clip, T.white(8))
 
-        if self._hovered and self._video:
+        if self._lift.v > 0.0 and self._video and not self._selected:
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(QColor(255, 255, 255, 80), 1.5))
-            p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 4, 4)
+            p.setPen(QPen(T.white(round(90 * self._lift.v)), 1.5))
+            p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), _THUMB_R, _THUMB_R)
 
-        # Compress progress arc overlay
         if self._video and self._compressing:
-            _draw_compress_arc(p, _STRIP_THUMB_W, _STRIP_THUMB_H, self._compress_pct)
+            _draw_compress_arc(p, _STRIP_THUMB_W, _STRIP_THUMB_H, self._compress_pct, _THUMB_R)
+        if self._video and self._selected:
+            _draw_preview_selection(p, rect)
         p.end()
 
 
 class _GalleryStrip(QWidget):
-    H = _STRIP_THUMB_H + 18
-
     def __init__(self) -> None:
         super().__init__()
-        self.setFixedHeight(self.H)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._on_open: callable = lambda: None
         self._on_play: callable = lambda v: None
         self._on_changed: callable = lambda action, v, new_path: None
         self._videos:  list[dict] = []
+        self._preview_path: str | None = None
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 9, 10, 9)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(_STRIP_GAP)
 
-        self._thumbs = [_StripThumb(self._play, self._changed)
-                        for _ in range(_STRIP_N)]
-        for t in self._thumbs:
-            lay.addWidget(t)
-
+        self._thumbs: list[_StripThumb] = []
+        self._captions: list[QLabel] = []
+        for _ in range(_STRIP_N):
+            cell = QVBoxLayout()
+            # 7 px under the thumb at rest; the thumb widget's extra height
+            # is headroom above it for the hover lift.
+            cell.setSpacing(7)
+            t = _StripThumb(self._play, self._changed)
+            cap = _label("", 12, T.TEXT, 500)
+            cap.setFixedWidth(_STRIP_THUMB_W)
+            cell.addWidget(t)
+            cell.addWidget(cap)
+            lay.addLayout(cell)
+            self._thumbs.append(t)
+            self._captions.append(cap)
+        lay.addStretch(1)
         self._refresh()
 
     def set_callbacks(self, on_open, on_play, on_changed=None) -> None:
@@ -569,7 +1399,24 @@ class _GalleryStrip(QWidget):
 
     def _refresh(self) -> None:
         for i, t in enumerate(self._thumbs):
-            t.set_video(self._videos[i] if i < len(self._videos) else None)
+            v = self._videos[i] if i < len(self._videos) else None
+            t.set_video(v)
+            cap = self._captions[i]
+            text = _caption(v)
+            fm = cap.fontMetrics()
+            cap.setText(fm.elidedText(text, Qt.TextElideMode.ElideRight, _STRIP_THUMB_W))
+            colour = T.TEXT_DIM if (v or {}).get("pending") else T.TEXT
+            cap.setStyleSheet(f"color: {colour}; background: transparent; {T.css_font(12, 500)}")
+        self.set_preview_path(self._preview_path)
+
+    def set_preview_path(self, path: str | None) -> None:
+        self._preview_path = path
+        norm = os.path.normcase(os.path.normpath(path)) if path else None
+        for t in self._thumbs:
+            video = t._video or {}
+            vp = os.path.normcase(os.path.normpath(video.get("path", "") or ""))
+            t.set_selected(bool(norm and norm == vp and not video.get("pending")
+                                and video.get("kind", "video") == "video"))
 
     def set_compress(self, path: str | None, pct: int) -> None:
         norm = os.path.normcase(os.path.normpath(path)) if path else None
@@ -585,501 +1432,110 @@ class _GalleryStrip(QWidget):
             t.update()
 
 
-class _GalleryHeader(QWidget):
-    H = 44
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setFixedHeight(self.H)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self._cb      = lambda: None
-        self._hovered = False
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(18, 0, 18, 0)
-
-        lbl = QLabel("Gallery")
-        lbl.setStyleSheet(
-            f"color: rgba(255,255,255,180); font-size: 12px; font-weight: 600; {_F}")
-        arrow = QLabel("›")
-        arrow.setStyleSheet(
-            f"color: rgba(255,255,255,100); font-size: 14px; {_F}")
-        lay.addWidget(lbl)
-        lay.addStretch()
-        lay.addWidget(arrow)
-
-    def set_callback(self, cb) -> None:
-        self._cb = cb
-
-    def enterEvent(self, _) -> None:
-        self._hovered = True
-        self.update()
-
-    def leaveEvent(self, _) -> None:
-        self._hovered = False
-        self.update()
-
-    def mousePressEvent(self, e) -> None:
-        if e.button() == Qt.MouseButton.LeftButton:
-            self._cb()
-
-    def paintEvent(self, _) -> None:
-        if self._hovered:
-            p = QPainter(self)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(_C_HOVER))
-            p.drawRect(self.rect())
-            p.end()
-
-
 # ---------------------------------------------------------------------------
-# Sub-row — indented child action with hierarchy connector
+# Cards
 # ---------------------------------------------------------------------------
 
-class _SubRow(QWidget):
-    H = 54
-
-    def __init__(self, kind: str, title: str, sub: str = "", on_click=None) -> None:
+class _ReplayCard(_Card):
+    def __init__(self, clock) -> None:
         super().__init__()
-        self.setFixedHeight(self.H)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self._cb      = on_click
-        self._hovered = False
-        self._pressed = False
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(46, 0, 18, 0)   # indented so icon ≈ below parent text
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 18, 18, 16)
         lay.setSpacing(0)
 
-        self._icon = _Icon(kind)
-        lay.addWidget(self._icon)
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        top.addWidget(_label("Instant Replay", 14, T.TEXT, 600))
+        self.chip = _StateChip(clock)
+        top.addWidget(self.chip)
+        top.addStretch(1)
+        lay.addLayout(top)
         lay.addSpacing(14)
 
-        col = QVBoxLayout()
-        col.setSpacing(2)
-        col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        cap = QHBoxLayout()
+        cap.setSpacing(6)
+        self._cap_lead = _label("Save will keep the last", 13, T.TEXT_DIM)
+        self._cap_val = _label("0:00", 13, T.TEXT, 600, mono=True)
+        self._cap_max = _label("max 5:00", 12, T.TEXT_FAINT, mono=True)
+        cap.addWidget(self._cap_lead)
+        cap.addWidget(self._cap_val)
+        cap.addStretch(1)
+        cap.addWidget(self._cap_max)
+        lay.addLayout(cap)
+        lay.addSpacing(10)
 
-        self._title_lbl = QLabel(title)
-        self._title_lbl.setStyleSheet(
-            f"color: rgba(255,255,255,175); font-size: 12px; font-weight: 500; {_F}")
-        col.addWidget(self._title_lbl)
+        self.bar = _BufferBar(clock)
+        lay.addWidget(self.bar)
+        lay.addSpacing(12 - _BLEED)       # buttons carry _BLEED px of lift room
 
-        self._sub_lbl = QLabel(sub)
-        self._sub_lbl.setStyleSheet(
-            f"color: rgba(255,255,255,80); font-size: 11px; {_F}")
-        self._sub_lbl.setVisible(bool(sub))
-        col.addWidget(self._sub_lbl)
+        self._on_row = QWidget()
+        orow = QHBoxLayout(self._on_row)
+        orow.setContentsMargins(0, 0, 0, 0)
+        orow.setSpacing(10)
+        self.save_btn = _PrimaryButton("Save replay")
+        self.save_btn.set_texts("Saving…", "Saved")
+        self.hold_btn = _HoldButton("Hold to disable", "Keep holding…")
+        self.hold_btn.setFixedWidth(150)
+        orow.addWidget(self.save_btn, 1)
+        orow.addWidget(self.hold_btn)
+        lay.addWidget(self._on_row)
 
-        lay.addLayout(col, 1)
+        self.on_btn = _PrimaryButton("Turn on Instant Replay")
+        lay.addWidget(self.on_btn)
+        lay.addSpacing(10 - _BLEED)
 
-        self._right_lbl = QLabel("")
-        self._right_lbl.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._right_lbl.setStyleSheet(
-            f"color: rgba(255,255,255,110); font-size: 12px; {_F}")
-        lay.addWidget(self._right_lbl)
+        self._hint = _label("", 12, T.TEXT_FAINT, extra="line-height: 140%;")
+        self._hint.setWordWrap(True)
+        lay.addWidget(self._hint)
 
-    def set_sub(self, text: str) -> None:
-        self._sub_lbl.setText(text)
-        self._sub_lbl.setVisible(bool(text))
-
-    def enterEvent(self, _) -> None:
-        self._hovered = True
-        self.update()
-
-    def leaveEvent(self, _) -> None:
-        self._hovered = False
-        self.update()
-
-    def mousePressEvent(self, e) -> None:
-        if e.button() == Qt.MouseButton.LeftButton:
-            self._pressed = True
-
-    def mouseReleaseEvent(self, e) -> None:
-        # Activating on release, not on press, is what makes a misaimed click
-        # recoverable: hold the button, slide off the row, let go, nothing runs.
-        if e.button() != Qt.MouseButton.LeftButton:
-            return
-        pressed, self._pressed = self._pressed, False
-        if pressed and self.rect().contains(e.position().toPoint()) and self._cb:
-            self._cb()
-
-    def paintEvent(self, _) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self._hovered:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(_C_HOVER))
-            p.drawRect(0, 0, self.width(), self.height())
-        # L-connector: vertical from parent down, then horizontal to content
-        connector_x = 29          # x-centre of parent's icon (margin 18 + icon half 11)
-        mid_y       = self.H // 2
-        pen = QPen(QColor(255, 255, 255, 38), 1.5,
-                   Qt.PenStyle.SolidLine,
-                   Qt.PenCapStyle.RoundCap,
-                   Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        p.drawLine(connector_x, 0,     connector_x, mid_y)  # vertical
-        p.drawLine(connector_x, mid_y, 46,          mid_y)  # horizontal to icon
-        p.end()
+    def set_values(self, active: bool, kept_s: float, max_s: float,
+                   animate: bool = False) -> None:
+        self.chip.set_live(active)
+        self._on_row.setVisible(active)
+        self.on_btn.setVisible(not active)
+        self._cap_lead.setText("Save will keep the last" if active else "Instant Replay is off")
+        self._cap_val.setVisible(active)
+        self._cap_val.setText(T.fmt_clock(kept_s))
+        self._cap_max.setText(f"max {T.fmt_clock(max_s)}")
+        self.bar.set_values(active, kept_s, max_s, animate)
+        self._hint.setText(
+            "Disabling throws the buffer away, so it needs a 1-second hold."
+            if active else
+            f"Keeps the last {T.fmt_clock(max_s)} in memory, ready to save.")
 
 
-# ---------------------------------------------------------------------------
-# Separator
-# ---------------------------------------------------------------------------
-
-class _Sep(QWidget):
-    def __init__(self) -> None:
+class _RecordCard(_Card):
+    def __init__(self, clock) -> None:
         super().__init__()
-        self.setFixedHeight(1)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-
-    def paintEvent(self, _) -> None:
-        p = QPainter(self)
-        p.setPen(QPen(_C_SEP, 1))
-        p.drawLine(0, 0, self.width(), 0)
-        p.end()
-
-
-# ---------------------------------------------------------------------------
-# Row widget
-# ---------------------------------------------------------------------------
-
-class _Row(QWidget):
-    H = 70
-
-    # ── inline two-step confirmation (destructive rows) ──────────────────────
-    CF_DEAD_MS  = 250    # clicks ignored right after arming — kills double-clicks
-    CF_TTL_MS   = 4000   # silence means "no": the row reverts on its own
-    _CF_BTN_W   = 96
-    _CF_BTN_H   = 34
-    _CF_GAP     = 8
-    _CF_PAD     = 18
-    _CF_ACCENT  = QColor(255, 176, 60)
-
-    def __init__(self, kind: str, title: str, sub: str = "",
-                 on_click=None) -> None:
-        super().__init__()
-        self.setFixedHeight(self.H)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self._cb      = on_click
-        self._hovered = False
-        self._pressed = False
-
-        self._cf_on       = False
-        self._cf_question = ""
-        self._cf_yes      = ""
-        self._cf_no       = ""
-        self._cf_on_yes   = None
-        self._cf_on_no    = None
-        self._cf_yes_right = True    # destructive button hugs the right edge
-        self._cf_armed_at = 0.0
-        self._cf_press: str | None = None   # "yes" | "no" | "bg" | None
-        self._cf_hot:   str | None = None
-        self._cf_tick: QTimer | None = None
-        self._cf_cursor = Qt.CursorShape.PointingHandCursor
-        self._cf_last_x: int | None = None   # x of the click that armed us
-
+        self.setFixedHeight(76)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(18, 0, 18, 0)
-        lay.setSpacing(0)
-
-        self._icon = _Icon(kind)
-        lay.addWidget(self._icon)
-        lay.addSpacing(16)
-
+        lay.setContentsMargins(16, 0, 14, 0)
+        lay.setSpacing(14)
+        self.dot = _RecDot(clock)
+        lay.addWidget(self.dot)
         col = QVBoxLayout()
         col.setSpacing(3)
         col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-
-        self._title_lbl = QLabel(title)
-        self._title_lbl.setStyleSheet(
-            f"color: rgba(255,255,255,215); font-size: 13px; font-weight: 500; {_F}")
-        col.addWidget(self._title_lbl)
-
-        self._sub_lbl = QLabel(sub)
-        self._sub_lbl.setStyleSheet(
-            f"color: rgba(255,255,255,95); font-size: 11px; {_F}")
-        self._sub_lbl.setVisible(bool(sub))
-        col.addWidget(self._sub_lbl)
-
+        col.addWidget(_label("Record", 14, T.TEXT, 600))
+        self.sub = _label("Full session to disk", 12, T.TEXT_DIM)
+        col.addWidget(self.sub)
         lay.addLayout(col, 1)
-        lay.addSpacing(10)
+        self.btn = _GhostButton("Start")
+        lay.addWidget(self.btn)
 
-        self._right_lbl = QLabel("")
-        self._right_lbl.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._right_lbl.setStyleSheet(
-            f"color: rgba(255,255,255,110); font-size: 12px; {_F}")
-        lay.addWidget(self._right_lbl)
-
-    def set_sub(self, text: str) -> None:
-        self._sub_lbl.setText(text)
-        # A state push from OBS must not un-hide the labels the confirm covers
-        self._sub_lbl.setVisible(bool(text) and not self._cf_on)
-
-    def set_right(self, text: str, bright: bool = False) -> None:
-        self._right_lbl.setText(text)
-        alpha = 200 if bright else 110
-        self._right_lbl.setStyleSheet(
-            f"color: rgba(255,255,255,{alpha}); font-size: 12px; {_F}")
-
-    def set_icon_active(self, v: bool) -> None:
-        self._icon.set_active(v)
-
-    def enterEvent(self, _) -> None:
-        self._hovered = True
-        self.update()
-
-    def leaveEvent(self, _) -> None:
-        self._hovered = False
-        if self._cf_on:
-            self._cf_hot = None
-            self._cf_sync_cursor()
-        self.update()
-
-    # ── confirmation ─────────────────────────────────────────────────────────
-
-    def arm_confirm(self, question: str, yes_text: str, no_text: str,
-                    on_yes, on_no=None, away_from: int | None = None) -> None:
-        """Turn the row into an inline "are you sure?" with two hit targets.
-
-        ``away_from`` is the x of the click that armed the row; the destructive
-        button is laid out in the opposite half so the pointer that just fired
-        never rests on it.  Defaults to the x of the last click on this row.
-        """
-        ax = away_from if away_from is not None else self._cf_last_x
-        self._cf_yes_right = True if ax is None else ax < self.width() / 2
-        self._cf_question  = question
-        self._cf_yes       = yes_text
-        self._cf_no        = no_text
-        self._cf_on_yes    = on_yes
-        self._cf_on_no     = on_no
-        self._cf_armed_at  = time.monotonic()
-        self._cf_press     = None
-        self._cf_hot       = None
-        self._cf_on        = True
-
-        self._set_content_visible(False)
-        self.setMouseTracking(True)
-        self._cf_sync_cursor()
-        if self._cf_tick is None:
-            self._cf_tick = QTimer(self)
-            self._cf_tick.setInterval(50)
-            self._cf_tick.timeout.connect(self._cf_on_tick)
-        self._cf_tick.start()
-        self.update()
-
-    def is_confirming(self) -> bool:
-        return self._cf_on
-
-    def cancel_confirm(self) -> None:
-        self._cf_reset(notify=True)
-
-    def _cf_reset(self, notify: bool) -> None:
-        if not self._cf_on:
-            return
-        self._cf_on = False
-        if self._cf_tick is not None:
-            self._cf_tick.stop()
-        self.setMouseTracking(False)
-        self._cf_cursor = Qt.CursorShape.PointingHandCursor
-        self.setCursor(self._cf_cursor)
-        self._set_content_visible(True)
-        on_no = self._cf_on_no
-        self._cf_on_yes = self._cf_on_no = None
-        self._cf_press  = self._cf_hot  = None
-        self.update()
-        if notify and on_no:
-            on_no()
-
-    def _cf_on_tick(self) -> None:
-        if not self._cf_on:
-            return
-        if self._cf_elapsed_ms() >= self.CF_TTL_MS:
-            self.cancel_confirm()
-            return
-        self._cf_sync_cursor()
-        self.update()
-
-    def _cf_elapsed_ms(self) -> float:
-        return (time.monotonic() - self._cf_armed_at) * 1000.0
-
-    def _cf_live(self) -> bool:
-        return self._cf_elapsed_ms() >= self.CF_DEAD_MS
-
-    def _cf_sync_cursor(self) -> None:
-        want = (Qt.CursorShape.PointingHandCursor
-                if self._cf_on and self._cf_hot and self._cf_live()
-                else Qt.CursorShape.ArrowCursor)
-        if want != self._cf_cursor:
-            self._cf_cursor = want
-            self.setCursor(want)
-
-    def _set_content_visible(self, on: bool) -> None:
-        self._icon.setVisible(on)
-        self._title_lbl.setVisible(on)
-        self._sub_lbl.setVisible(on and bool(self._sub_lbl.text()))
-        self._right_lbl.setVisible(on)
-
-    def _cf_rects(self):
-        from PyQt6.QtCore import QRect
-        y = (self.H - self._CF_BTN_H) // 2
-        w = self.width()
-        if self._cf_yes_right:
-            yes_x = w - self._CF_PAD - self._CF_BTN_W
-            no_x  = yes_x - self._CF_GAP - self._CF_BTN_W
+    def set_values(self, active: bool, paused: bool, elapsed: float,
+                   animate: bool = False) -> None:
+        self.dot.set_state(active, paused, animate)
+        if not active:
+            self.sub.setText("Full session to disk")
+            self.sub.setStyleSheet(f"color: {T.TEXT_DIM}; background: transparent; {T.css_font(12)}")
+        elif paused:
+            self.sub.setText(f"Paused · {T.fmt_hms(elapsed)}")
+            self.sub.setStyleSheet(f"color: {T.AMBER}; background: transparent; {T.css_font(13, 500, mono=True)}")
         else:
-            yes_x = self._CF_PAD
-            no_x  = yes_x + self._CF_BTN_W + self._CF_GAP
-        return (QRect(yes_x, y, self._CF_BTN_W, self._CF_BTN_H),
-                QRect(no_x,  y, self._CF_BTN_W, self._CF_BTN_H))
-
-    def _cf_hit(self, pos) -> str | None:
-        yes_r, no_r = self._cf_rects()
-        if yes_r.contains(pos):
-            return "yes"
-        if no_r.contains(pos):
-            return "no"
-        return None
-
-    def _cf_release(self, pos) -> None:
-        armed, self._cf_press = self._cf_press, None
-        if armed is None or not self._cf_live():
-            return
-        if (self._cf_hit(pos) or "bg") != armed:
-            return                      # slid off the target — no decision made
-        if armed == "yes":
-            cb = self._cf_on_yes
-            self._cf_reset(notify=False)
-            if cb:
-                cb()
-        else:
-            self.cancel_confirm()       # "no" and a miss inside the row both back out
-
-    # ── input ────────────────────────────────────────────────────────────────
-
-    def mousePressEvent(self, e) -> None:
-        if e.button() != Qt.MouseButton.LeftButton:
-            return
-        if self._cf_on:
-            # During the dead time the press is dropped, so the release that
-            # follows finds no armed target and cannot decide anything.
-            self._cf_press = ((self._cf_hit(e.position().toPoint()) or "bg")
-                              if self._cf_live() else None)
-            return
-        self._pressed = True
-
-    def mouseReleaseEvent(self, e) -> None:
-        # Activating on release, not on press, is what makes a misaimed click
-        # recoverable: hold the button, slide off the row, let go, nothing runs.
-        if e.button() != Qt.MouseButton.LeftButton:
-            return
-        if self._cf_on:
-            self._cf_release(e.position().toPoint())
-            return
-        pressed, self._pressed = self._pressed, False
-        if not pressed:
-            return
-        pos = e.position().toPoint()
-        if not self.rect().contains(pos):
-            return
-        self._cf_last_x = pos.x()
-        if self._cb:
-            self._cb()
-
-    def mouseMoveEvent(self, e) -> None:
-        if not self._cf_on:
-            return
-        hot = self._cf_hit(e.position().toPoint())
-        if hot != self._cf_hot:
-            self._cf_hot = hot
-            self._cf_sync_cursor()
-            self.update()
-
-    # ── paint ────────────────────────────────────────────────────────────────
-
-    def paintEvent(self, _) -> None:
-        if self._cf_on:
-            self._cf_paint()
-            return
-        if self._hovered:
-            p = QPainter(self)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(_C_HOVER))
-            p.drawRect(0, 0, self.width(), self.height())
-            p.end()
-
-    def _cf_paint(self) -> None:
-        from PyQt6.QtCore import QRectF
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = self.width(), self.height()
-        live = self._cf_live()
-        a    = self._CF_ACCENT
-
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(QColor(a.red(), a.green(), a.blue(), 16)))
-        p.drawRect(0, 0, w, h)
-        p.setBrush(QBrush(QColor(a.red(), a.green(), a.blue(), 205)))
-        p.drawRect(0, 0, 3, h)
-
-        yes_r, no_r = self._cf_rects()
-        if self._cf_yes_right:
-            tx0, tx1 = self._CF_PAD + 8, no_r.x() - 12
-            align = Qt.AlignmentFlag.AlignLeft
-        else:
-            tx0, tx1 = no_r.right() + 12, w - self._CF_PAD
-            align = Qt.AlignmentFlag.AlignRight
-
-        font = QFont("Segoe UI", 10)
-        font.setWeight(QFont.Weight.DemiBold)
-        p.setFont(font)
-        p.setPen(QPen(QColor(255, 255, 255, 235)))
-        p.drawText(QRectF(tx0, 0, max(0, tx1 - tx0), h),
-                   align | Qt.AlignmentFlag.AlignVCenter, self._cf_question)
-
-        self._cf_paint_btn(p, no_r,  self._cf_no,  live, False)
-        self._cf_paint_btn(p, yes_r, self._cf_yes, live, True)
-
-        # Time left before the row gives up and reverts on its own
-        left = 1.0 - self._cf_elapsed_ms() / self.CF_TTL_MS
-        if left > 0:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor(a.red(), a.green(), a.blue(), 90)))
-            p.drawRect(QRectF(0, h - 2, w * left, 2))
-        p.end()
-
-    def _cf_paint_btn(self, p, r, text: str, live: bool, destructive: bool) -> None:
-        from PyQt6.QtCore import QRectF
-        hot = live and self._cf_hot == ("yes" if destructive else "no")
-        # The dead time is drawn, not merely enforced: dimmed buttons say "not yet"
-        k = 1.0 if live else 0.40
-        if destructive:
-            bg     = QColor(196,  68,  58, int((150 if hot else  96) * k))
-            border = QColor(238, 118, 104, int((190 if hot else 130) * k))
-            fg     = QColor(255, 228, 224, int(240 * k))
-        else:
-            bg     = QColor(255, 255, 255, int(( 40 if hot else  22) * k))
-            border = QColor(255, 255, 255, int(( 85 if hot else  50) * k))
-            fg     = QColor(255, 255, 255, int(230 * k))
-
-        rr = QRectF(r)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(bg))
-        p.drawRoundedRect(rr, 5, 5)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(border, 1))
-        p.drawRoundedRect(rr.adjusted(0.5, 0.5, -0.5, -0.5), 5, 5)
-
-        font = QFont("Segoe UI", 9)
-        font.setWeight(QFont.Weight.DemiBold)
-        p.setFont(font)
-        p.setPen(QPen(fg))
-        p.drawText(rr, Qt.AlignmentFlag.AlignCenter, text)
+            self.sub.setText(f"● {T.fmt_hms(elapsed)}")
+            self.sub.setStyleSheet(f"color: {T.CORAL_TEXT}; background: transparent; {T.css_font(13, 500, mono=True)}")
+        self.btn.set_text("Stop" if active else "Start")
 
 
 # ---------------------------------------------------------------------------
@@ -1089,7 +1545,7 @@ class _Row(QWidget):
 class QuickMenuWidget(QWidget):
     """
     Full-height overlay panel anchored to the screen's right edge.
-    Slides in / out with a QPropertyAnimation on pos.
+    Slides in / out on the display-rate clock (ui/anim.py).
     """
 
     def __init__(
@@ -1099,6 +1555,7 @@ class QuickMenuWidget(QWidget):
         on_toggle_replay=None,
         on_save_replay=None,
         on_open_recordings=None,
+        on_open_settings=None,
     ) -> None:
         super().__init__(None)
         self._monitor     = monitor
@@ -1106,32 +1563,53 @@ class QuickMenuWidget(QWidget):
         self._cb_rpl      = on_toggle_replay    or (lambda: None)
         self._cb_save     = on_save_replay      or (lambda: None)
         self._cb_open_rec = on_open_recordings  or (lambda: None)
+        self._cb_settings = on_open_settings    or (lambda: None)
+        self._cb_gallery  = lambda: None
 
         self._rec_active = False
         self._rec_paused = False
         self._rpl_active = False
         self._rec_start: float | None = None
         self._rec_accum: float = 0.0
+        self._rpl_start: float | None = None
+        self._replay_max = 300.0
+        self._connected = False
 
         self._visible_target  = False
         self._autoclose_armed = False
-        self._anim: QPropertyAnimation | None = None
+        self._anim = None
+        self._reveal = None                 # anim.rise handle of the cards
         self._companions: list = []         # keep menu alive when focused
         self._linked_companions: list = []  # also closed when menu closes
         self._cursor_extra: int = 0         # ShowCursor(True) calls to undo on close
         self._drag_active: bool = False     # suspends autoclose while a DnD is in flight
         self._backdrop = _Backdrop(self.hide_menu)
+        self._t0 = time.monotonic()
 
         self._setup_window()
         self._build_ui()
 
+        # One clock drives every looping animation, at the monitor's refresh
+        # rate, and only while the menu is visible.
+        self._frame = anim.precise_timer(self)
+        self._frame.timeout.connect(self._on_frame)
+
         self._tick = QTimer(self)
         self._tick.setInterval(1000)
-        self._tick.timeout.connect(self._update_timer)
+        self._tick.timeout.connect(self._refresh_live)
+
+        self._save_reset = QTimer(self)
+        self._save_reset.setSingleShot(True)
+        self._save_reset.timeout.connect(lambda: self._replay.save_btn.set_state("idle"))
 
         self._focus_poll = QTimer(self)
         self._focus_poll.setInterval(150)
         self._focus_poll.timeout.connect(self._poll_focus)
+
+        self._refresh()
+
+    def _clock(self) -> float:
+        return time.monotonic() - self._t0
 
     # ── window ───────────────────────────────────────────────────────────────
 
@@ -1160,130 +1638,144 @@ class QuickMenuWidget(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        root.setContentsMargins(1, 0, 0, 0)     # 1 px for the left hairline
         root.setSpacing(0)
-
-        self._stack = QStackedWidget()
-        self._stack.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        root.addWidget(self._stack)
-
-        # ── Page 0: main ─────────────────────────────────────────────────
-        p0 = QWidget()
-        p0.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        lay0 = QVBoxLayout(p0)
-        lay0.setContentsMargins(0, 0, 0, 0)
-        lay0.setSpacing(0)
-        self._stack.addWidget(p0)
 
         # Header
         hdr = QWidget()
-        hdr.setFixedHeight(58)
-        hdr.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        hdr.setFixedHeight(76)
         hl = QHBoxLayout(hdr)
-        hl.setContentsMargins(18, 0, 12, 0)
-        hl.setSpacing(0)
-
-        brand = QLabel("OBSPlay")
-        brand.setStyleSheet(
-            f"color: rgba(255,255,255,220); font-size: 15px; font-weight: 600; {_F}")
-        self._hotkey_hint = QLabel("")
-        self._hotkey_hint.setStyleSheet(
-            f"color: rgba(255,255,255,55); font-size: 11px; {_F}")
-
-        close = QPushButton("✕")
-        close.setFixedSize(32, 32)
-        close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.setStyleSheet(f"""
-            QPushButton {{ background: transparent; color: rgba(255,255,255,100);
-                           border: none; font-size: 12px; {_F} }}
-            QPushButton:hover {{ color: rgba(255,255,255,220);
-                                 background: rgba(255,255,255,18);
-                                 border-radius: 4px; }}
-        """)
+        hl.setContentsMargins(_PAD, 0, 16, 0)
+        hl.setSpacing(12)
+        hl.addWidget(_Logo())
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
+        title_col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        title_col.addWidget(_label("OBSPlay", 15, T.TEXT, 600))
+        status = QHBoxLayout()
+        status.setSpacing(6)
+        self._status_dot = _StatusDot()
+        self._status_lbl = _label("Waiting for OBS", 12, T.TEXT_DIM)
+        status.addWidget(self._status_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        status.addWidget(self._status_lbl)
+        status.addStretch(1)
+        title_col.addLayout(status)
+        hl.addLayout(title_col, 1)
+        self._menu_keys = _KeyCaps("")
+        hl.addWidget(self._menu_keys)
+        close = _IconButton("close", 44, "Close")
         close.clicked.connect(self.hide_menu)
-
-        hl.addWidget(brand)
-        hl.addSpacing(10)
-        hl.addWidget(self._hotkey_hint)
-        hl.addStretch()
         hl.addWidget(close)
-        lay0.addWidget(hdr)
-        lay0.addWidget(_Sep())
+        root.addWidget(hdr)
 
-        # Gallery section
-        self._gallery_hdr   = _GalleryHeader()
+        # Body — scrolls on short screens instead of squashing the cards
+        body = QWidget()
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(_PAD, 0, _PAD, 12)
+        # 14 px between blocks; the action tiles carry _BLEED px of lift room
+        # on each side, so the gaps around them are that much narrower.
+        bl.setSpacing(0)
+
+        self._replay = _ReplayCard(self._clock)
+        self._replay.save_btn.clicked.connect(self._on_save_clicked)
+        self._replay.hold_btn.held.connect(self._cb_rpl)
+        self._replay.on_btn.clicked.connect(self._cb_rpl)
+        bl.addWidget(self._replay)
+        bl.addSpacing(14)
+
+        self._record = _RecordCard(self._clock)
+        self._record.btn.clicked.connect(self._cb_rec)
+        bl.addWidget(self._record)
+        bl.addSpacing(14 - _BLEED)
+
+        actions = QWidget()
+        al = QGridLayout(actions)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setHorizontalSpacing(8)
+        for i, (g, text, fn) in enumerate((
+                ("grid", "Gallery", lambda: self._cb_gallery()),
+                ("folder", "Recordings", self._open_recordings),
+                ("sliders", "Settings", self._open_settings))):
+            tile = _ActionTile(g, text)
+            tile.clicked.connect(fn)
+            al.addWidget(tile, 0, i)
+        bl.addWidget(actions)
+        bl.addSpacing(14 - _BLEED)
+
+        recent = QWidget()
+        rl = QVBoxLayout(recent)
+        rl.setContentsMargins(0, 4, 0, 0)
+        rl.setSpacing(10 - _STRIP_LIFT)     # the thumbs keep lift headroom on top
+        rh = QHBoxLayout()
+        rh.addWidget(_label("RECENT", 12, T.TEXT_DIM, 600, extra="letter-spacing: 1px;"))
+        rh.addStretch(1)
+        self._all_link = _ClickLabel("All clips  →")
+        self._all_link.clicked.connect(lambda: self._cb_gallery())
+        rh.addWidget(self._all_link)
+        rl.addLayout(rh)
         self._gallery_strip = _GalleryStrip()
-        lay0.addWidget(self._gallery_hdr)
-        lay0.addWidget(self._gallery_strip)
-        lay0.addWidget(_Sep())
+        rl.addWidget(self._gallery_strip)
+        bl.addWidget(recent)
+        bl.addStretch(1)
 
-        # Record row
-        self._rec_row = _Row("record", "Record", "Start recording",
-                             on_click=self._elsewhere(self._cb_rec))
-        lay0.addWidget(self._rec_row)
-        lay0.addWidget(_Sep())
+        scroll = QScrollArea()
+        scroll.setWidget(body)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        root.addWidget(scroll, 1)
 
-        # Instant Replay row
-        self._rpl_row = _Row("replay", "Instant Replay", "Toggle replay buffer",
-                             on_click=self._on_replay_clicked)
-        lay0.addWidget(self._rpl_row)
+        # Footer
+        foot = QWidget()
+        fl = QVBoxLayout(foot)
+        fl.setContentsMargins(_PAD, 16, _PAD, 20)
+        self._library = _LibraryMeter()
+        fl.addWidget(self._library)
+        root.addWidget(foot)
+        self._footer = foot
 
-        self._rpl_sep = _Sep()
-        lay0.addWidget(self._rpl_sep)
+        self._reveal_targets = [self._replay, self._record, actions, recent, foot]
 
-        self._save_row = _SubRow("save", "Save Replay", "Save current replay",
-                                 on_click=self._elsewhere(self._on_save_clicked))
-        self._save_sep = _Sep()
-        lay0.addWidget(self._save_row)
-        lay0.addWidget(self._save_sep)
-        self._save_row.setVisible(False)
-        self._save_sep.setVisible(False)
+    # ── actions ──────────────────────────────────────────────────────────────
 
-        # Open Recordings Folder row
-        lay0.addWidget(_Row("folder", "Open Recordings Folder",
-                            on_click=self._elsewhere(self._open_recordings)))
-        lay0.addStretch(1)
-
-    # ── replay buffer: one click on, two clicks off ──────────────────────────
-
-    def _on_replay_clicked(self) -> None:
-        """Starting the buffer costs one click; stopping it asks first.
-
-        Losing the buffer is silent and unrecoverable — the clip you meant to
-        keep simply never existed — and this row sits directly above Save
-        Replay, so a miss by one row turns "keep that" into "throw it away".
-        Only the destructive direction is gated.
-        """
-        if not self._rpl_active:
-            self._cb_rpl()
+    def _on_save_clicked(self) -> None:
+        if self._replay.save_btn.state() == "busy":
             return
-        self._rpl_row.arm_confirm(
-            question = "Stop the replay buffer?",
-            yes_text = "Stop",
-            no_text  = "Keep",
-            on_yes   = self._cb_rpl,
-        )
+        self._cb_save()
+        self._replay.save_btn.set_state("busy")
+        # OBS normally answers within a second; never leave the button spinning
+        self._save_reset.start(8000)
 
-    def _elsewhere(self, fn):
-        """Wrap a row action so acting on any other row drops a pending
-        confirmation instead of leaving it armed behind the user's back."""
-        def run() -> None:
-            self._rpl_row.cancel_confirm()
-            fn()
-        return run
+    def notify_replay_saved(self) -> None:
+        self._replay.save_btn.set_state("done")
+        self._save_reset.start(2200)
+
+    def _open_recordings(self) -> None:
+        # Menu currently has foreground (user just clicked).  Grant ASFW_ANY so
+        # the explorer.exe that OBS spawns can take foreground itself —
+        # otherwise it opens behind whatever was visible before the menu.
+        try:
+            ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)
+        except Exception:
+            pass
+        self._cb_open_rec()
+        self.hide_menu()
+
+    def _open_settings(self) -> None:
+        try:
+            ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)
+        except Exception:
+            pass
+        self.hide_menu()
+        self._cb_settings()
 
     def keyPressEvent(self, event) -> None:
-        if (event.key() == Qt.Key.Key_Escape
-                and self._rpl_row.is_confirming()):
-            self._rpl_row.cancel_confirm()
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide_menu()
             return
         super().keyPressEvent(event)
-
-    def mousePressEvent(self, event) -> None:
-        # Reaches here only for clicks on the panel's own background — the rows
-        # eat their own presses — so treat it as "clicked away".
-        self._rpl_row.cancel_confirm()
-        super().mousePressEvent(event)
 
     # ── show / hide ──────────────────────────────────────────────────────────
 
@@ -1311,19 +1803,25 @@ class QuickMenuWidget(QWidget):
             cb()
 
         shown, hidden, h = self._positions()
+        self._end_reveal()          # re-opened mid slide-out: settle the last one
         self.setFixedHeight(h)
         self.move(hidden)
+        self._refresh()
         if not self.isVisible():
             self.show()
+        # Still inside this call, so nothing has been painted yet: the cards
+        # get their offset and zero opacity before the first frame.
+        self._start_reveal()
 
         # Show backdrop first (below menu in z-order), then raise menu above it.
         # The backdrop intercepts WM_SETCURSOR for the whole screen so the
-        # cursor is visible everywhere, not just over the 420 px panel.
+        # cursor is visible everywhere, not just over the panel.
         self._backdrop.show_on(self._get_screen().geometry())
-        self._slide(hidden, shown)
+        self._slide(hidden, shown, _IN_MS)
         self.raise_()  # ensure menu panel is above the backdrop
         self._cursor_extra = _force_foreground(int(self.winId()))
-        QTimer.singleShot(_ANIM_MS + 50, self._arm_autoclose)
+        self._frame.start()
+        QTimer.singleShot(_IN_MS + 50, self._arm_autoclose)
 
     def set_on_show(self, cb) -> None:
         self._on_show_cb = cb
@@ -1333,11 +1831,10 @@ class QuickMenuWidget(QWidget):
             return
         self._visible_target  = False
         self._autoclose_armed = False
-        # A row left armed would greet the next open with a live "Stop" button
-        # under the cursor — exactly the one-click loss this guards against.
-        self._rpl_row.cancel_confirm()
+        # A hold in progress must not finish after the menu is gone
+        self._replay.hold_btn.cancel()
         self._focus_poll.stop()
-        self._backdrop.hide()
+        self._backdrop.dismiss()
         _restore_cursor(self._cursor_extra)
         self._cursor_extra = 0
 
@@ -1345,28 +1842,55 @@ class QuickMenuWidget(QWidget):
             if w is not None and w.isVisible():
                 closer = getattr(w, "close_player", None)
                 if callable(closer):
-                    closer(force=force)
+                    # Closing the overlay always takes the player with it, even
+                    # mid-export: jobs keep running without the window (status
+                    # capsule, gallery tile and a toast report them).  Only the
+                    # *automatic* close on focus loss waits for a busy player.
+                    closer(force=True)
                 else:
                     w.hide()
 
         shown, hidden, _ = self._positions()
-        self._slide(shown, hidden, on_done=self.hide)
+        self._slide(shown, hidden, _OUT_MS, on_done=self._after_hide)
 
-    def _slide(self, start: QPoint, end: QPoint, on_done=None) -> None:
+    def _after_hide(self) -> None:
+        if not self._visible_target:
+            self._frame.stop()
+            self._tick.stop()       # labels are refreshed again on show
+            self._end_reveal()
+            self._replay.bar.settle()
+            self.hide()
+
+    def _slide(self, start: QPoint, end: QPoint, ms: int, on_done=None) -> None:
         if self._anim is not None:
             self._anim.stop()
             self._anim = None
-        a = QPropertyAnimation(self, b"pos")
-        a.setDuration(_ANIM_MS)
-        a.setStartValue(start)
-        a.setEndValue(end)
         slide_in = end.x() < start.x()
-        a.setEasingCurve(
-            QEasingCurve.Type.OutCubic if slide_in else QEasingCurve.Type.InCubic)
-        if on_done:
-            QTimer.singleShot(_ANIM_MS + 20, on_done)
-        a.start()
-        self._anim = a
+        self._anim = anim.tween(
+            ms, lambda p: self.move(anim.lerp_point(start, end, p)),
+            QEasingCurve.Type.OutQuart if slide_in else QEasingCurve.Type.InCubic,
+            on_done)
+
+    def _start_reveal(self) -> None:
+        """Cards rise 16 px into place and fade in, one after another, while
+        the panel slides in (mockup `.rise .d1–.d5`)."""
+        self._end_reveal()
+        # anim.rise reads the laid-out positions: flush every pending layout
+        # first (show() and _refresh() may just have invalidated some), or a
+        # late relayout would hand the cards a different home mid-flight.
+        for _ in range(3):
+            QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+            self.layout().activate()
+        self._reveal = anim.rise(
+            self._reveal_targets, dy=_RISE_DY, ms=_RISE_MS,
+            stagger=_RISE_STAGGER, delay=_RISE_DELAY, easing=_EXPO)
+
+    def _end_reveal(self) -> None:
+        # stop() snaps every card home and drops its opacity effect — effects
+        # re-render the whole subtree offscreen and must not linger.
+        handle, self._reveal = self._reveal, None
+        if handle is not None:
+            handle.stop()
 
     def _arm_autoclose(self) -> None:
         if self._visible_target:
@@ -1410,46 +1934,27 @@ class QuickMenuWidget(QWidget):
 
     # ── public setters ───────────────────────────────────────────────────────
 
-    def _on_save_clicked(self) -> None:
-        self._cb_save()
-        self._save_row.set_sub("Saving.")
-        self._save_dot_n = 0
-        if not hasattr(self, "_save_spin"):
-            self._save_spin = QTimer(self)
-            self._save_spin.setInterval(350)
-            self._save_spin.timeout.connect(self._tick_save_spin)
-        self._save_spin.start()
-
-    def _tick_save_spin(self) -> None:
-        self._save_dot_n = (self._save_dot_n + 1) % 3
-        self._save_row.set_sub("Saving" + "." * (self._save_dot_n + 1))
-
-    def notify_replay_saved(self) -> None:
-        if hasattr(self, "_save_spin"):
-            self._save_spin.stop()
-        self._save_row.set_sub("Saved!")
-        QTimer.singleShot(2500, lambda: self._save_row.set_sub("Save current replay"))
-
-    def _open_recordings(self) -> None:
-        # Menu currently has foreground (user just clicked).  Grant ASFW_ANY so
-        # the explorer.exe that OBS spawns via UDP can take foreground itself —
-        # otherwise it opens behind whatever was visible before the menu.
-        try:
-            ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)
-        except Exception:
-            pass
-        self._cb_open_rec()
-        self.hide_menu()
-
     def update_monitor(self, monitor: int) -> None:
         self._monitor = monitor
 
     def set_gallery_handlers(self, on_open, on_play, on_changed=None) -> None:
-        self._gallery_hdr.set_callback(on_open)
+        self._cb_gallery = on_open
         self._gallery_strip.set_callbacks(on_open, on_play, on_changed)
 
     def update_gallery_videos(self, videos: list) -> None:
-        self._gallery_strip.set_videos(videos)
+        self._gallery_strip.set_videos(videos[:_STRIP_N])
+        real = [v for v in videos if not v.get("pending")]
+        self._all_link.setText(f"All {len(real)} clips  →" if real else "Gallery  →")
+        clips = sum(int(v.get("size_bytes", 0) or 0) for v in real)
+        free, drive = 0, ""
+        if real:
+            path = real[0].get("path", "")
+            drive = os.path.splitdrive(path)[0] or os.path.dirname(path)
+            try:
+                free = shutil.disk_usage(os.path.dirname(path) or path).free
+            except OSError:
+                free = 0
+        self._library.set_values(clips, free, drive)
 
     def add_companion(self, win) -> None:
         """Windows that should keep the quick menu alive when focused."""
@@ -1461,7 +1966,21 @@ class QuickMenuWidget(QWidget):
         self._linked_companions.append(win)
 
     def update_hotkey_hint(self, s: str) -> None:
-        self._hotkey_hint.setText(s)
+        self._menu_keys.set_keys(s)
+
+    def set_action_hotkeys(self, save_replay: str, toggle_recording: str) -> None:
+        self._replay.save_btn.set_hotkey(save_replay)
+        self._record.btn.set_hotkey(toggle_recording)
+
+    def set_replay_length(self, seconds: float) -> None:
+        self._replay_max = float(seconds or 300)
+        self._refresh_live()
+
+    def set_connected(self, connected: bool) -> None:
+        self._connected = connected
+        self._status_dot.set_on(connected)
+        self._status_lbl.setText("OBS connected · profile OBSPlay" if connected
+                                 else "Waiting for OBS")
 
     # ── state ────────────────────────────────────────────────────────────────
 
@@ -1469,66 +1988,70 @@ class QuickMenuWidget(QWidget):
         self,
         rec_active: bool, rec_paused: bool, rpl_active: bool,
         rec_start: float | None, rec_accum: float,
+        rpl_start: float | None = None,
     ) -> None:
+        if rpl_active and not self._rpl_active:
+            self._replay.save_btn.set_state("idle")
+        if not rpl_active:
+            # The buffer stopped some other way (hotkey, OBS itself) — a hold
+            # in progress is now about something that already happened.
+            self._replay.hold_btn.cancel()
         self._rec_active = rec_active
         self._rec_paused = rec_paused
         self._rpl_active = rpl_active
         self._rec_start  = rec_start
         self._rec_accum  = rec_accum
+        self._rpl_start  = rpl_start
         self._refresh()
 
+    def _buffer_kept(self) -> float:
+        if not self._rpl_active:
+            return 0.0
+        if self._rpl_start is None:
+            return self._replay_max     # started before we connected: assume full
+        return min(self._replay_max, max(0.0, time.time() - self._rpl_start))
+
+    def _rec_elapsed(self) -> float:
+        if not self._rec_active:
+            return 0.0
+        if self._rec_paused or not self._rec_start:
+            return self._rec_accum
+        return self._rec_accum + (time.time() - self._rec_start)
+
     def _refresh(self) -> None:
-        # Recording row
-        self._rec_row.set_icon_active(self._rec_active)
-        if self._rec_active:
-            self._rec_row.set_sub(
-                "Recording paused" if self._rec_paused else "Click to stop")
-        else:
-            self._rec_row.set_sub("Start recording")
+        self._refresh_live()
+        live = (self._rec_active and not self._rec_paused) or (
+            self._rpl_active and self._buffer_kept() < self._replay_max)
+        # the 1 s label tick only matters while someone can see the labels
+        if live and self._visible_target and not self._tick.isActive():
+            self._tick.start()
 
-        self._update_timer()
-
-        if self._rec_active and not self._rec_paused and self._rec_start:
-            if not self._tick.isActive():
-                self._tick.start()
-        else:
+    def _refresh_live(self) -> None:
+        # Transitions only while the menu is open; hidden, state just snaps.
+        animate = self._visible_target
+        self._replay.set_values(self._rpl_active, self._buffer_kept(),
+                                self._replay_max, animate)
+        self._record.set_values(self._rec_active, self._rec_paused,
+                                self._rec_elapsed(), animate)
+        idle = not (self._rec_active and not self._rec_paused) and not (
+            self._rpl_active and self._buffer_kept() < self._replay_max)
+        if idle:
             self._tick.stop()
 
-        # Replay row
-        self._rpl_row.set_icon_active(self._rpl_active)
+    def _on_frame(self) -> None:
         if self._rpl_active:
-            self._rpl_row.set_sub("Click to stop replay buffer")
-            self._rpl_row.set_right("Active", bright=True)
-        else:
-            # The buffer stopped some other way (hotkey, OBS itself) — the
-            # question on screen is now about something that already happened.
-            self._rpl_row.cancel_confirm()
-            self._rpl_row.set_sub("Toggle replay buffer")
-            self._rpl_row.set_right("Inactive")
-
-        show_save = self._rpl_active
-        self._save_row.setVisible(show_save)
-        self._save_sep.setVisible(show_save)
-        self._rpl_sep.setVisible(not show_save)
-
-    def _update_timer(self) -> None:
-        if not self._rec_active:
-            self._rec_row.set_right("")
-            return
-        if self._rec_paused:
-            total = int(self._rec_accum)
-        else:
-            run   = (time.time() - self._rec_start) if self._rec_start else 0.0
-            total = int(self._rec_accum + run)
-        h, m, s = total // 3600, (total % 3600) // 60, total % 60
-        self._rec_row.set_right(f"{h:02d}:{m:02d}:{s:02d}",
-                                bright=not self._rec_paused)
+            self._replay.bar.update()
+            self._replay.chip.update()
+        if self._rec_active and not self._rec_paused:
+            self._record.dot.update()
 
     # ── paint ────────────────────────────────────────────────────────────────
 
     def paintEvent(self, _) -> None:
         p = QPainter(self)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(_C_BG))
-        p.drawRect(0, 0, self.width(), self.height())
+        p.fillRect(self.rect(), T.qc(T.PANEL, T.PANEL_ALPHA))
+        p.fillRect(QRectF(0, 0, 1, self.height()), T.white(20))
+        if hasattr(self, "_footer"):
+            y = self._footer.geometry().top()
+            p.fillRect(QRectF(_PAD, y, self.width() - 2 * _PAD, 1), T.white(18))
         p.end()
