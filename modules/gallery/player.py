@@ -2962,7 +2962,7 @@ class VideoPlayer(QWidget):
                       inner_from=origin, inner_to=self._video_area_global(),
                       fit_from=0.0, fit_to=1.0,
                       on_land=self._after_zoom_in, linger_ms=110,
-                      chrome=self._snapshot())
+                      chrome=self._snapshot(), on_press=self._ghost_pressed)
         else:
             self._fade_window(1.0, 0)
             self.show()
@@ -2975,6 +2975,16 @@ class VideoPlayer(QWidget):
         """The ghost has landed exactly on the window: show the real one."""
         self._fade_window(1.0, 0)
         self._set_satellites(True)
+
+    def _ghost_pressed(self) -> None:
+        """A click on the flying preview means "play": the ghost holds it
+        until it lands, then the player starts.  Never pauses, so a second
+        click during the flight is harmless."""
+        if not self.isVisible():
+            return
+        if self._player is not None and self._player.isPlaying():
+            return
+        self._toggle_play()
 
     def _ghost_pixmap(self, video: dict) -> "QPixmap | None":
         """The sharpest frame we already have: the player's poster once it

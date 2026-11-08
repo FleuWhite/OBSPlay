@@ -77,14 +77,25 @@ class _Ghost(QWidget):
     is really on screen there.
     """
 
-    def __init__(self, pixmap: QPixmap | None) -> None:
+    def __init__(self, pixmap: QPixmap | None, on_press=None) -> None:
         super().__init__(None)
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint
-                            | Qt.WindowType.WindowStaysOnTopHint
-                            | Qt.WindowType.Tool)
+        # The ghost must never become the active window: the gallery overlay
+        # closes when focus leaves it, and the player closes with it.  A plain
+        # Tool window gets activated by a click (WA_TransparentForMouseEvents
+        # only filters Qt's dispatch, Windows still hit-tests the window).
+        # Without a press handler the ghost is fully click-through; with one
+        # it takes clicks but never activation.
+        flags = (Qt.WindowType.FramelessWindowHint
+                 | Qt.WindowType.WindowStaysOnTopHint
+                 | Qt.WindowType.Tool
+                 | Qt.WindowType.WindowDoesNotAcceptFocus)
+        if on_press is None:
+            flags |= Qt.WindowType.WindowTransparentForInput
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._on_press = on_press
         self._px = pixmap if pixmap is not None and not pixmap.isNull() else None
         self._radius = 12.0
         self._alpha = 1.0
@@ -92,6 +103,11 @@ class _Ghost(QWidget):
         self._fit = 0.0
         self._chrome: QPixmap | None = None   # snapshot of the real window
         self._chrome_a = 0.0
+
+    def mousePressEvent(self, e) -> None:
+        if self._on_press is not None and e.button() == Qt.MouseButton.LeftButton:
+            self._on_press()
+        e.accept()
 
     def paintEvent(self, _) -> None:
         p = QPainter(self)
@@ -133,7 +149,8 @@ def run(pixmap: QPixmap | None, start: QRect, end: QRect, ms: int,
         radius_from: float, radius_to: float, fade_out: bool = False,
         on_land=None, inner_from: QRect | None = None, inner_to: QRect | None = None,
         fit_from: float = 0.0, fit_to: float = 0.0, linger_ms: int = 0,
-        chrome: QPixmap | None = None, chrome_in: bool = True) -> None:
+        chrome: QPixmap | None = None, chrome_in: bool = True,
+        on_press=None) -> None:
     """Fly a ghost from ``start`` to ``end`` (global rects).
 
     ``inner_from`` / ``inner_to`` are where the picture sits (default: the
@@ -142,8 +159,22 @@ def run(pixmap: QPixmap | None, start: QRect, end: QRect, ms: int,
     underneath takes over without a hard cut.  ``chrome`` is a snapshot of
     the window: it fades in over the second half of an opening flight
     (``chrome_in``) or out over the first half of a closing one.
+
+    ``on_press`` makes the ghost clickable (it still never takes focus): a
+    click during the flight is held and delivered right after ``on_land``,
+    a click while it lingers is delivered at once.  Without it the ghost is
+    click-through.
     """
-    g = _Ghost(pixmap)
+    landed = [False]
+    pressed = [False]
+
+    def press() -> None:
+        if landed[0]:
+            on_press()
+        else:
+            pressed[0] = True
+
+    g = _Ghost(pixmap, press if on_press is not None else None)
     in_a = QRect(inner_from) if inner_from is not None else QRect(start)
     in_b = QRect(inner_to) if inner_to is not None else QRect(end)
     g.setGeometry(start)
@@ -176,6 +207,9 @@ def run(pixmap: QPixmap | None, start: QRect, end: QRect, ms: int,
             g.raise_()                 # stay above the window it hands over to
         if on_land:
             on_land()
+        landed[0] = True
+        if pressed[0] and on_press is not None:
+            on_press()
         if linger_ms > 0 and not sip.isdeleted(g):
             entry[1] = anim.tween(linger_ms, lambda p: (setattr(g, "_alpha", 1.0 - p), g.update())
                                   if not sip.isdeleted(g) else None,
