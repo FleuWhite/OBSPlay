@@ -1,109 +1,118 @@
-# OBSPlay — замена NVIDIA ShadowPlay на базе OBS
+# OBSPlay
 
-Мгновенные повторы, горячие клавиши, оверлей и библиотека клипов поверх OBS
-Studio. Пользователю нужен только Windows 10/11 и установленный OBS Studio 28+:
-Python, PyQt6 и FFmpeg уже входят в установщик.
+Instant replay, hotkeys, an in-game overlay and a clip library on top of OBS
+Studio, in the spirit of NVIDIA ShadowPlay. You only need Windows 10/11 and OBS
+Studio 28 or newer: Python, PyQt6 and FFmpeg ship inside the installer.
 
-## Возможности
+## Features
 
-- **Оверлей** по `Ctrl+Shift+Z` — запись, буфер повторов, последние клипы.
-  Выключение буфера защищено подтверждением: одним промахом его не потерять.
-- **Галерея** — библиотека записей с превью при наведении, поиском по папкам,
-  сортировкой по дате / размеру / длительности / имени и контекстным меню
-  (открыть, показать в папке, скопировать путь, переименовать, удалить в корзину).
-- **Плеер** с покадровой перемоткой, полноэкранным режимом и сохранением кадра в PNG.
-- **Редактор** — обрезка и сжатие через ffmpeg, с очередью заданий и отменой.
-  Прогресс виден на плитке нового клипа и в индикаторе состояния.
-- **Smart Folders** — записи раскладываются по папкам с названием игры.
-- **App Audio Capture** — звук активного приложения пишется на отдельный трек.
-- **Уведомления** в стиле NVIDIA App, не забирающие фокус у игры.
+- **Overlay** on `Ctrl+Shift+Z`: recording, the replay buffer and recent clips.
+  Turning the buffer off takes a press-and-hold, so a stray click cannot lose it.
+- **Hotkeys**: `Alt+F10` saves a replay, `Alt+F9` starts or stops recording.
+  Both can be changed in Settings.
+- **Gallery**: your recordings with hover previews, search, folders, stars,
+  sorting by date, size, length or name, and multi-select for bulk star,
+  compress, move and delete.
+- **Player and editor** on one screen: frame stepping, fullscreen, trimming on
+  the timeline, compression, saving a frame as PNG. Exports queue up and can be
+  cancelled; progress shows on the new clip's tile and in the status capsule.
+- **Smart Folders**: recordings are sorted into folders named after the game.
+- **App Audio Capture**: the active application's sound goes to its own track.
+- **Notifications** that never steal focus from the game.
 
-## Установка
+## Installation
+
+Requirements:
 
 - Windows 10/11
 - OBS Studio 28+
 
-Скачайте `OBSPlay-Setup-<версия>.exe` из Releases, запустите его и откройте
-OBSPlay через меню «Пуск» или ярлык на рабочем столе. Права администратора не
-нужны: приложение устанавливается только для текущего пользователя.
+Download `OBSPlay-Setup-<version>.exe` from
+[Releases](https://github.com/FleuWhite/OBSPlay/releases/latest) and run it.
+No administrator rights are needed: OBSPlay installs for the current user only.
 
-Первый запуск проведёт через мастер. Он:
+The installer is not code-signed yet, so Windows SmartScreen may warn about an
+unrecognized app. Click **More info**, then **Run anyway**.
 
-- создаст резервную копию затрагиваемых настроек OBS;
-- создаст отдельный профиль и коллекцию сцен `OBSPlay`;
-- включит встроенный obs-websocket;
-- сохранит выбранную папку клипов.
+On first launch a setup wizard:
 
-Существующие профили и коллекции OBS не изменяются. Если настройка OBS оборвётся,
-снимок восстанавливается автоматически.
+- backs up the OBS settings it is about to touch;
+- creates a separate `OBSPlay` profile and scene collection;
+- enables the built-in obs-websocket server;
+- saves the folder for your clips.
 
-Иконка OBSPlay живёт в системном трее. Там находятся настройки, папка записей,
-перезапуск OBS, проверка обновлений, автозапуск и выход.
+Your existing OBS profiles and scene collections are left alone. If setup is
+interrupted, the backup is restored automatically.
 
-## Обновления и данные
+OBSPlay lives in the system tray. From there you reach Settings, the recordings
+folder, restarting OBS, update checks, autostart and Quit.
 
-OBSPlay проверяет подписанный канал обновлений в фоне. Перед установкой он
-проверяет Ed25519-подпись manifest, размер и SHA-256 установщика, ждёт завершения
-экспорта клипа/записи, закрывается, обновляется и запускает новую версию.
+## Updates and your data
 
-Обновление не перезаписывает пользовательские данные:
+OBSPlay checks a signed update feed in the background. Before installing, it
+verifies the manifest's Ed25519 signature and the installer's size and SHA-256,
+waits for any clip export or recording to finish, closes, updates and starts
+the new version.
 
-- настройки и лог: `%LOCALAPPDATA%\OBSPlay`;
-- резервные копии OBS: `%LOCALAPPDATA%\OBSPlay\backups\obs`;
-- профиль OBS: `%APPDATA%\obs-studio\basic\profiles\OBSPlay`;
-- клипы: выбранная пользователем папка.
+Updates never overwrite your data:
 
-Деинсталлятор удаляет программу и её автозапуск, но намеренно оставляет настройки,
-профиль OBS, резервные копии и клипы.
+- settings and log: `%LOCALAPPDATA%\OBSPlay`;
+- OBS backups: `%LOCALAPPDATA%\OBSPlay\backups\obs`;
+- OBS profile: `%APPDATA%\obs-studio\basic\profiles\OBSPlay`;
+- clips: the folder you chose.
 
-## Запуск из исходников
+The uninstaller removes the program and its autostart entry but deliberately
+keeps settings, the OBS profile, backups and clips.
 
-Для разработки нужен Python 3.11:
+## Running from source
+
+Development needs Python 3.11:
 
 ```bash
 py -3.11 -m pip install -r requirements.txt
 py -3.11 obsplay.py
 ```
 
-Полезные флаги:
+Useful flags:
 
 ```bash
-py -3.11 obsplay.py --setup   # заново прогнать мастер
-py -3.11 obsplay.py --test    # показать все уведомления для проверки
+py -3.11 obsplay.py --setup   # run the setup wizard again
+py -3.11 obsplay.py --test    # fire every notification for a visual check
 py -3.11 obsplay.py --config path/to/config.json
 ```
 
-## Разработка
+## Development
 
-Архитектура, контракты данных и известные грабли — в [CLAUDE.md](CLAUDE.md).
+Architecture, data contracts and known pitfalls are described in
+[CLAUDE.md](CLAUDE.md).
 
-Новый модуль:
+Adding a module:
 
-1. Создать пакет `modules/<name>/` с классом, у которого есть `start()` и `stop()`.
-2. Инстанцировать его в `OBSPlayApp.start()` (`obsplay.py`) и добавить в `self._modules`.
-3. Добавить секцию в `_DEFAULT_CONFIG` (`core/config.py`) и, если нужно,
-   вкладку в `ui/settings_window.py`.
+1. Create a package `modules/<name>/` with a class that has `start()` and `stop()`.
+2. Instantiate it in `OBSPlayApp.start()` (`obsplay.py`) and add it to `self._modules`.
+3. Add a section to `_DEFAULT_CONFIG` (`core/config.py`) and, if needed, a page
+   in `ui/settings_window.py`.
 
-Ядро (шина событий, конфиг, хоткеи, трей) менять при этом не требуется.
+The core (event bus, config, hotkeys, tray) does not need to change.
 
-Тесты:
+Tests:
 
 ```bash
 py -3.11 -m unittest discover -s tests -v
 ```
 
-Полная Windows-сборка:
+Full Windows build:
 
 ```powershell
 .\build.ps1 -InstallBuildDependencies
 ```
 
-Скрипт синхронизирует версию из `core/version.py`, собирает отдельный
-updater-helper, приложение и per-user Inno Setup installer. Результат:
-`installer/output/OBSPlay-Setup-<версия>.exe`.
+The script syncs the version from `core/version.py` and builds the updater
+helper, the application and the per-user Inno Setup installer. Output:
+`installer/output/OBSPlay-Setup-<version>.exe`.
 
-## Лицензия
+## License
 
-OBSPlay распространяется по GNU GPL v3 или более новой версии. Текст лицензии —
-в `LICENSE`, сведения о PyQt6/Qt и точной сборке FFmpeg — в
-`THIRD_PARTY_NOTICES.md` и `vendor/FFMPEG_BUILD.txt`.
+OBSPlay is distributed under the GNU GPL v3 or later. The license text is in
+`LICENSE`; details on PyQt6/Qt and the exact FFmpeg build are in
+`THIRD_PARTY_NOTICES.md` and `vendor/FFMPEG_BUILD.txt`.

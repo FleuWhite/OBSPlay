@@ -1,8 +1,8 @@
 # AGENTS.md
 
-Контекст проекта живёт в [CLAUDE.md](CLAUDE.md) — там точка входа, архитектура,
-контракты данных и грабли.
+Project context lives in [CLAUDE.md](CLAUDE.md): the entry point, architecture,
+data contracts and pitfalls.
 
-Отдельный файл здесь не дублируется намеренно: раньше AGENTS.md и CLAUDE.md
-разошлись и оба описывали архитектуру годовой давности (UDP-транспорт, галерея
-как «не начатая»), из-за чего новые сессии стартовали с ложной картой.
+It is deliberately not duplicated here: AGENTS.md and CLAUDE.md once drifted
+apart and both described a year-old architecture (UDP transport, the gallery as
+"not started"), so new sessions began with a false map.

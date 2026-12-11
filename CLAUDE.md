@@ -1,405 +1,436 @@
-# OBSPlay — CLAUDE.md (контекст для новых чатов)
+# OBSPlay: CLAUDE.md (context for new sessions)
 
-## Что это
-Замена NVIDIA ShadowPlay на базе OBS Studio. Python 3.11 + PyQt6, Windows.
-Единственное требование к пользователю — установленный OBS 28+; всё остальное
-приложение настраивает само.
+## What this is
+An NVIDIA ShadowPlay replacement built on OBS Studio. Python 3.11 + PyQt6,
+Windows. The only thing the user must have is OBS 28+; the app configures
+everything else itself.
 
-## Точка входа — одна
-`obsplay.py` — единственная точка входа и для исходников, и для PyInstaller.
-Второй вход (`overlay.py`) и OBS-скрипт
-(`obsplay_settings.py`) удалены 09.08.2026 вместе с UDP-транспортом: две версии
-расходились по функциональности и правки проверялись не в том окружении, в
-котором работал пользователь.
+## One entry point
+`obsplay.py` is the only entry point, both for running from source and for
+PyInstaller. The second entry (`overlay.py`) and the OBS script
+(`obsplay_settings.py`) were removed on 2026-08-09 together with the UDP
+transport: the two versions drifted apart in features, and fixes were tested in
+a different environment from the one the user actually ran.
 
-С 30.08.2026 поддерживается Windows-дистрибутив: PyInstaller onedir + per-user
-Inno Setup. В установленной версии ресурсы читаются из `_MEIPASS`, настройки —
-только из `%LOCALAPPDATA%\OBSPlay`. Внешний FFmpeg всегда изолирован в
-`vendor/bin`: нельзя позволять PyInstaller копировать его DLL в корень
-`_internal`, иначе они подменяют DLL Qt Multimedia.
+Since 2026-08-30 there is a supported Windows distribution: PyInstaller onedir
+plus a per-user Inno Setup installer. The installed build reads resources from
+`_MEIPASS` and settings only from `%LOCALAPPDATA%\OBSPlay`. The external FFmpeg
+always stays isolated in `vendor/bin`: never let PyInstaller copy its DLLs into
+the root of `_internal`, or they replace the Qt Multimedia DLLs.
 
 ```bash
-py -3.11 obsplay.py          # обычный запуск
-py -3.11 obsplay.py --setup  # заново прогнать мастер первого запуска
-py -3.11 obsplay.py --test   # выстрелить все уведомления для визуальной проверки
-.\build.ps1                  # updater-helper + приложение + Inno installer
+py -3.11 obsplay.py          # normal run
+py -3.11 obsplay.py --setup  # run the first-launch wizard again
+py -3.11 obsplay.py --test   # fire every notification for a visual check
+.\build.ps1                  # updater helper + app + Inno installer
 ```
-В PATH `python` = 3.14 без PyQt6 — всегда `py -3.11`.
+`python` on PATH is 3.14 without PyQt6: always use `py -3.11`.
 
-## Дистрибутив и обновления
+## Distribution and updates
 
-- Версия и publisher живут только в `core/version.py`; перед сборкой
-  `tools/sync_release_metadata.py` генерирует Inno/PE metadata.
-- `obsplay.spec` собирает onedir, `updater.spec` — отдельный onefile helper.
-  Helper копируется в writable update-dir, ждёт выхода родителя, запускает Inno
-  и после успеха стартует новую версию. Нельзя запускать Inno прямо из OBSPlay:
-  его `AppMutex` проверяется раньше, чем процесс успевает закрыться.
-- Update manifest подписан Ed25519 и дополнительно фиксирует HTTPS URL, размер,
-  SHA-256 и срок действия (90 дней). С 11.12.2026 репозиторий
-  FleuWhite/OBSPlay публичный, feed лежит файлом `obsplay-update.json` в
-  последнем релизе (`releases/latest/download/...`).
-- Выпуск версии: поднять `APP_VERSION`, запушить тег `vX.Y.Z`; release workflow
-  собирает и публикует установщик и source zip. CI манифест **не** подписывает:
-  скачать установщик из релиза, подписать локально
-  `tools/make_update_manifest.py` (пароль ключа спрашивать у владельца) и
-  `gh release upload vX.Y.Z obsplay-update.json`. Без нового релиза за 90 дней
-  манифест нужно переподписать, иначе клиенты его отвергнут.
-- Приватный ключ: `C:\Users\fleux\keys\obsplay_update.pem`, зашифрован паролем
-  владельца, ACL только на его учётку. Никогда не коммитится; загрузка в GitHub
-  Actions Secrets требует отдельного явного разрешения владельца.
-- Inno перед upgrade очищает только `{app}\_internal` и основной EXE. Данные,
-  OBS-профиль, бэкапы и клипы лежат вне `{app}` и uninstall их не удаляет.
+- Version and publisher live only in `core/version.py`; before a build
+  `tools/sync_release_metadata.py` generates the Inno/PE metadata.
+- `obsplay.spec` builds the onedir app, `updater.spec` a separate onefile
+  helper. The helper is copied to a writable update dir, waits for the parent
+  to exit, runs Inno and, on success, starts the new version. Never launch Inno
+  straight from OBSPlay: its `AppMutex` is checked before the process manages
+  to close.
+- The update manifest is signed with Ed25519 and also pins the HTTPS URL, size,
+  SHA-256 and an expiry (90 days). Since 2026-12-11 the FleuWhite/OBSPlay
+  repository is public; the feed is the `obsplay-update.json` asset of the
+  latest release (`releases/latest/download/...`).
+- Releasing: bump `APP_VERSION`, push a `vX.Y.Z` tag; the release workflow
+  builds and publishes the installer and the source zip. CI does **not** sign
+  the manifest: download the installer from the release, sign locally with
+  `tools/make_update_manifest.py` (ask the owner for the key passphrase) and
+  `gh release upload vX.Y.Z obsplay-update.json`. If there is no new release
+  within 90 days, re-sign the manifest or clients will reject it.
+- Private key: `C:\Users\fleux\keys\obsplay_update.pem`, encrypted with the
+  owner's passphrase, ACL limited to the owner's account. Never committed;
+  uploading it to GitHub Actions Secrets needs separate explicit permission
+  from the owner.
+- Before an upgrade Inno clears only `{app}\_internal` and the main EXE. Data,
+  the OBS profile, backups and clips live outside `{app}`, and uninstall does
+  not remove them.
+- The repository and its docs are in English. Russian strings in the code are
+  functional (Cyrillic key symbols for the RU layout, the localized Windows
+  microphone name) and must stay.
 
-## Архитектура связи с OBS (websocket, не UDP)
-`core/obs_ws.py` — клиент obs-websocket v5, встроенного в OBS 28+. Один
-супервизор-поток владеет сокетом, переподключается сам, events переливаются в
-EventBus под именами `obs.*`. Запросы из других потоков сериализуются локом и
-коррелируются по requestId.
+## OBS link (websocket, not UDP)
+`core/obs_ws.py` is an obs-websocket v5 client, built into OBS 28+. A single
+supervisor thread owns the socket and reconnects on its own; events are
+forwarded to the EventBus as `obs.*`. Requests from other threads are
+serialized by a lock and matched by requestId.
 
-Первый запуск (`bootstrap.needs_full_setup`) поднимает мастер: он создаёт
-отдельный профиль OBS с именем `OBSPlay`, включает websocket и перезапускает OBS.
-Существующий профиль пользователя не трогается.
+First launch (`bootstrap.needs_full_setup`) opens the wizard: it creates a
+separate OBS profile named `OBSPlay`, enables the websocket and restarts OBS.
+The user's existing profile is not touched.
 
-## Структура
+## Layout
 ```
-obsplay.py                  # точка входа, owns lifecycle всех модулей
+obsplay.py                  # entry point, owns the lifecycle of every module
 core/
-  obs_ws.py                 # obs-websocket v5 клиент
-  bootstrap.py              # первый запуск, provisioning OBS
-  obs_setup.py              # запись профиля OBS (качество, fps, длина реплея)
-  obs_locator.py            # поиск установленного OBS
-  obs_launcher.py           # запуск/перезапуск OBS
-  config.py                 # config.json + poll каждые 2 с
-  version.py                # единая версия, publisher, update feed/key
+  obs_ws.py                 # obs-websocket v5 client
+  bootstrap.py              # first launch, OBS provisioning
+  obs_setup.py              # writes the OBS profile (quality, fps, replay length)
+  obs_locator.py            # finds the installed OBS
+  obs_launcher.py           # starts/restarts OBS
+  config.py                 # config.json + poll every 2 s
+  version.py                # single version, publisher, update feed/key
   updates.py                # signed feed, download, updater hand-off
-  obs_backup.py             # transactional snapshot/restore OBS config
-  fileops.py                # free_path / move_file: перенос без shutil.move
-  event_bus.py              # синхронная шина событий
-  hotkeys.py                # глобальные хоткеи через RegisterHotKey
-  single_instance.py        # именованный мьютекс
+  obs_backup.py             # transactional snapshot/restore of OBS config
+  fileops.py                # free_path / move_file: moves without shutil.move
+  event_bus.py              # synchronous event bus
+  hotkeys.py                # global hotkeys via RegisterHotKey
+  single_instance.py        # named mutex
   tray.py, paths.py, winapi.py, autostart.py
 modules/
-  quick_menu/               # оверлей-панель (hotkey ctrl+shift+z)
-  gallery/                  # библиотека клипов, плеер, trim/compress, stars.py
-  notifications/            # тосты: иконка в цветном круге, заголовок, деталь
-  status_indicator/         # статус-капсула: Replay · REC-таймер · экспорт
-  smart_folders/            # раскладка записей по папкам игр
-  app_audio/                # захват звука активного приложения на свой трек
+  quick_menu/               # overlay panel (hotkey ctrl+shift+z)
+  gallery/                  # clip library, player, trim/compress, stars.py
+  notifications/            # toasts: icon in a coloured circle, title, detail
+  status_indicator/         # status capsule: Replay · REC timer · export
+  smart_folders/            # sorts recordings into per-game folders
+  app_audio/                # captures the active app's audio on its own track
 ui/
-  tokens.py                 # ЕДИНАЯ палитра, шрифты, fmt_clock/fmt_hms
-  glyphs.py                 # stroke-иконки на сетке 24×24 (QPainter)
-  backdrop.py               # затемняющий фон за меню и галереей
-  zoom.py                   # переход «плитка ↔ плеер» (окно-призрак)
+  tokens.py                 # THE palette, fonts, fmt_clock/fmt_hms
+  glyphs.py                 # stroke icons on a 24×24 grid (QPainter)
+  backdrop.py               # dimming backdrop behind the menu and gallery
+  zoom.py                   # tile <-> player transition (ghost window)
   controls.py               # HotkeyEdit, Switch, Segmented, Card, ScreenPicker, Disclosure
   settings_window.py, wizard.py, theme.py
 ```
 
-## Дизайн-система
-**Принят новый макет, в код ещё не перенесён (03.12.2026).** Направление A
-«студийный рекордер»: https://claude.ai/artifact/5BK2V3mBrKM6fC53TmjH7k,
-утверждённая версия `1796306238-a541`. В нём меню, тосты и капсула, галерея,
-плеер с обрезкой и настройки. Доски B (светлый контактный лист) и C (полоса
-поверх игры) в том же макете отклонены. Старый лаймовый вид владелец счёл
-слишком «нейросетевым», расширять его не нужно. Что меняется при переносе:
-- графитовая палитра без лайма; на экране одна светлая главная кнопка,
-  красный `#e5484d` только для записи, янтарный `#ffb224` только для внимания;
-- IBM Plex Sans и IBM Plex Mono вместо Segoe UI и Cascadia Mono, шрифты
-  кладутся в установщик (лицензия OFL);
-- тонкие разделители вместо вложенных карточек, без пилюль, штриховки и
-  заголовков капсом;
-- квадратный индикатор состояния: белый у буфера, красный у записи, янтарный
-  у предупреждений; он же в тостах, капсуле и на плейхеде;
-- в блоке Instant replay только таймер буфера и кнопки Save replay и Hold to
-  stop. Ленту громкости за 5 минут владелец отклонил, не возвращать.
+## Design system
+**A new mockup is approved but not yet ported to code (2026-12-03).**
+Direction A, "studio recorder": https://claude.ai/artifact/5BK2V3mBrKM6fC53TmjH7k,
+approved version `1796306238-a541`. It covers the menu, toasts and capsule,
+gallery, player with trimming, and settings. Boards B (light contact sheet) and
+C (strip over the game) in the same mockup were rejected. The owner considers
+the old lime look too "AI-generated"; do not extend it. What changes when
+porting:
+- a graphite palette without lime; one light primary button per screen, red
+  `#e5484d` only for recording, amber `#ffb224` only for attention;
+- IBM Plex Sans and IBM Plex Mono instead of Segoe UI and Cascadia Mono, with
+  the fonts shipped in the installer (OFL license);
+- thin dividers instead of nested cards, no pills, no hatching, no all-caps
+  headings;
+- a square status indicator: white for the buffer, red for recording, amber for
+  warnings; the same square appears in toasts, the capsule and on the playhead;
+- the Instant replay block holds only the buffer timer and the Save replay and
+  Hold to stop buttons. The owner rejected the 5-minute loudness strip; do not
+  bring it back.
 
-Ниже описан текущий код, который пока следует старому макету:
+Below is the current code, which still follows the old mockup:
 https://claude.ai/artifact/Yc7hKrcHtNqU4y9Hv3Bfve (Claude Design).
-- Все цвета — из `ui/tokens.py`. Цвет несёт смысл: **лайм** `#C6F432` —
-  Instant Replay, экспорт, главные кнопки; **коралл** `#FF5C40` — запись;
-  **янтарь** `#FFB53D` — требует внимания; серый — просто информация.
-  Старые `#76B900` / `#4CAF50` не возвращать: раньше было два разных зелёных.
-- Шрифты: Segoe UI Variable (fallback Segoe UI), моно — Cascadia Mono /
-  Consolas. Таймкоды, размеры, хоткеи — всегда моно.
-- Зацикленные анимации (пинг LIVE, полосы буфера, мигание REC) крутятся от
-  одного таймера на частоте монитора и только пока окно видно
+- All colours come from `ui/tokens.py`. Colour carries meaning: **lime**
+  `#C6F432` is Instant Replay, export and primary buttons; **coral** `#FF5C40`
+  is recording; **amber** `#FFB53D` needs attention; grey is plain information.
+  Do not bring back the old `#76B900` / `#4CAF50`: there used to be two
+  different greens.
+- Fonts: Segoe UI Variable (fallback Segoe UI), mono is Cascadia Mono /
+  Consolas. Timecodes, sizes and hotkeys are always mono.
+- Looping animations (LIVE ping, buffer bars, REC blink) run off one timer at
+  the monitor refresh rate and only while the window is visible
   (`QuickMenuWidget._frame`, `IndicatorWidget._frame`).
-- Offscreen-рендер без шрифтов рисует квадратики: ставить
+- Offscreen rendering without fonts draws boxes: set
   `QT_QPA_FONTDIR=C:/Windows/Fonts`.
 
-## Thread safety (КРИТИЧНО)
-- Websocket и ffmpeg-воркеры живут в фоновых потоках.
-- Любой вызов Qt из не-Qt потока маршалуется через `QObject` с `pyqtSignal`
-  (паттерн `_Bridge`). `QTimer.singleShot` из чужого потока **не работает**.
-- Примеры: `modules/gallery/module.py::_Bridge`, `_EditPanel._sig_*`,
-  `_FrameBridge`, `_PosterBridge` в `player.py`.
-- `QPixmap` создаётся только в GUI-потоке. `thumbnailer` в воркерах декодирует
-  `QImage` и отдаёт его в колбэки; потребитель переводит в `QPixmap` через
-  `thumbnailer.to_pixmap()` уже в слоте.
-- В PyQt6 нет `QTimer.singleShot(ms, context, slot)`: такой вызов бросает
-  TypeError, а исключение в слоте без `sys.excepthook` убивает процесс.
-  Отложенный вызов в виджет, который могут удалить, идёт через
-  `ui.anim.later(ms, owner, fn)`. `obsplay.main` ставит `sys.excepthook`,
-  который пишет исключение в лог вместо падения.
+## Thread safety (CRITICAL)
+- The websocket and ffmpeg workers live in background threads.
+- Any Qt call from a non-Qt thread is marshalled through a `QObject` with a
+  `pyqtSignal` (the `_Bridge` pattern). `QTimer.singleShot` from a foreign
+  thread **does not work**.
+- Examples: `modules/gallery/module.py::_Bridge`, `_EditPanel._sig_*`,
+  `_FrameBridge`, `_PosterBridge` in `player.py`.
+- `QPixmap` is created only on the GUI thread. In workers `thumbnailer` decodes
+  a `QImage` and passes it to callbacks; the consumer converts it to a
+  `QPixmap` with `thumbnailer.to_pixmap()` inside the slot.
+- PyQt6 has no `QTimer.singleShot(ms, context, slot)`: such a call raises
+  TypeError, and an exception in a slot without `sys.excepthook` kills the
+  process. A deferred call into a widget that may be deleted goes through
+  `ui.anim.later(ms, owner, fn)`. `obsplay.main` installs a `sys.excepthook`
+  that logs the exception instead of crashing.
 
-## Паттерн виджетов
-- Виджеты оверлея — **top-level** (без родителя), иначе `setWindowOpacity()` не работает.
+## Widget pattern
+- Overlay widgets are **top-level** (no parent), otherwise `setWindowOpacity()`
+  does not work.
 - Win32 click-through: `WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`,
-  применять после `show()`.
-- Позиционирование — по `screen.availableGeometry()` (учитывает taskbar).
-- Анимации — **только через `ui/anim.py`**: `anim.tween(ms, fn, easing, on_done)`
-  для переходов, `anim.precise_timer()` для зацикленных. Это шаг по частоте
-  монитора (100 Гц здесь; `QPropertyAnimation` всегда тикает в 60 Гц, а
-  PyQt6 не даёт подменить `QAnimationDriver`). Всё считается от времени, не от
-  числа кадров; `on_done` надёжен, костыли `singleShot(dur + 20)` не нужны.
-- Модули импортируются **до** `QApplication`: никаких `T.font()` / `T.css_font()`
-  на уровне модуля или класса — `QFontDatabase` без приложения роняет процесс.
+  applied after `show()`.
+- Positioning uses `screen.availableGeometry()` (accounts for the taskbar).
+- Animations go **only through `ui/anim.py`**: `anim.tween(ms, fn, easing, on_done)`
+  for transitions, `anim.precise_timer()` for loops. They step at the monitor
+  refresh rate (100 Hz here; `QPropertyAnimation` always ticks at 60 Hz, and
+  PyQt6 does not allow replacing `QAnimationDriver`). Everything is computed
+  from time, not frame count; `on_done` is reliable, so `singleShot(dur + 20)`
+  hacks are not needed.
+- Modules are imported **before** `QApplication`: no `T.font()` /
+  `T.css_font()` at module or class level, because `QFontDatabase` without an
+  application crashes the process.
 
-## Мультивыбор в галерее
-- Выбор и фокус хранятся в `GalleryPanel` по **пути** (`_sel`, `_focus_path`,
-  `_anchor_path`) и переживают пересборку сетки; `_sync_selection` приводит
-  плитки и плашку `_BulkBar` в соответствие.
-- Клик по плитке открывает плеер; кружок, Ctrl+клик или любой клик, пока
-  что-то выбрано, — переключают выбор; Shift — диапазон.
-- Клавиши (фокус на самой панели): стрелки — пространственный переход между
-  плитками разных месяцев, Space, Enter, Del, Ctrl+A, `/` или Ctrl+F — поиск,
-  Esc — сначала снять выбор, потом закрыть панель. Рамка фокуса видна только
-  после нажатия клавиши (`_kb_focus`).
-- Плитку незаконченного экспорта (`pending`) можно сфокусировать, но нельзя
-  выбрать. Массовое удаление — `confirm_delete_many`: каждый файл в корзину
-  отдельно, один заблокированный не держит остальные.
-- Плашка `_BulkBar` как в макете: «N selected · размер», Star, Compress,
-  Move to…, Delete, ✕. «Show in folder» осталось только в контекстном меню.
-  - **Star** (и клавиша `S` — выбор, а без него плитка в фокусе): ставит
-    звезду всем, снимает только если звезда уже у всех (тогда кнопка «Unstar»).
-  - **Compress** — колбэк `on_compress(video)` из `module.py` на каждое
-    *видео* выбора (кадры и `pending` пропускаются) ->
-    `VideoPlayer.enqueue_compress(path, dur, "balanced")` -> та же очередь
-    `_EditPanel`, что и кнопка Export: плитка прогресса, капсула и тост
-    работают как при одиночном экспорте. Аудио копируется целиком (`0:a?`).
-  - **Move to…** — `QFileDialog` под `set_modal_active`, перенос в потоке
-    (`core/fileops.move_file`: `os.replace`, между дисками — копия в `.part`
-    и replace, существующий файл не перезаписывается — `_1`, `_2`…),
-    результаты через `_MoveBridge`. Модулю уходит `on_changed("moved", …)`:
-    он патчит список и один раз пересканирует.
-- Звёзды — `modules/gallery/stars.py::StarStore`, файл
-  `%LOCALAPPDATA%\OBSPlay\stars.json` (атомарно, temp + `os.replace`),
-  ключ — `normcase(abspath)`. Звезда идёт за файлом: rename / move / delete
-  в панели и в `module._on_file_changed`, перенос Smart Folders — через
-  `src` в событии `obs.file_organized`; при сканировании `prune_missing`
-  снимает звёзды с исчезнувших файлов внутри папки записей (только если
-  папка доступна). Чип «Starred N» всегда последний в ряду чипов.
-- Карточка хранилища (`_StorageCard`) видна только при `gallery.quota_gb > 0`:
-  кольцо used/quota (янтарь с 75 %, ниже — серое), «Clean-up can free X».
-  Кандидаты — незвёздные, не `pending`, старше `gallery.cleanup_days`.
-  **Ничего не удаляется автоматически**: Review открывает лист
-  `confirm_delete_many` со списком, и только подтверждение отправляет файлы
-  в корзину. Квоту и дни модуль передаёт в `set_storage_policy` и
-  переотправляет по `config.on_change`.
-- Ховер плитки: 8 сегментов сверху загораются по очереди (цикл 3,6 с) и
-  поперёк идёт полоса-блик (1,4 с) — один `_motion` precise_timer на панель,
-  тикает только пока какая-то плитка под курсором.
+## Gallery multi-select
+- Selection and focus are stored in `GalleryPanel` by **path** (`_sel`,
+  `_focus_path`, `_anchor_path`) and survive grid rebuilds; `_sync_selection`
+  brings the tiles and the `_BulkBar` in line.
+- Clicking a tile opens the player; the circle, Ctrl+click, or any click while
+  something is selected toggles selection; Shift selects a range.
+- Keys (focus on the panel itself): arrows move spatially between tiles across
+  months, Space, Enter, Del, Ctrl+A, `/` or Ctrl+F for search, Esc first clears
+  the selection and then closes the panel. The focus ring appears only after a
+  key press (`_kb_focus`).
+- An unfinished export tile (`pending`) can be focused but not selected. Bulk
+  delete is `confirm_delete_many`: each file goes to the Recycle Bin on its own,
+  so one locked file does not hold back the rest.
+- The `_BulkBar` follows the mockup: "N selected · size", Star, Compress,
+  Move to…, Delete, ✕. "Show in folder" stays only in the context menu.
+  - **Star** (also the `S` key: the selection, or the focused tile if nothing
+    is selected) stars everything and unstars only if all are already starred
+    (the button then reads "Unstar").
+  - **Compress** is the `on_compress(video)` callback from `module.py`, called
+    for every *video* in the selection (frames and `pending` are skipped) ->
+    `VideoPlayer.enqueue_compress(path, dur, "balanced")` -> the same
+    `_EditPanel` queue as the Export button: the progress tile, capsule and
+    toast behave as for a single export. Audio is copied whole (`0:a?`).
+  - **Move to…** is a `QFileDialog` under `set_modal_active`, with the move on
+    a thread (`core/fileops.move_file`: `os.replace`; across drives a copy to
+    `.part` then replace; an existing file is never overwritten, `_1`, `_2`…
+    are appended), results via `_MoveBridge`. The module receives
+    `on_changed("moved", …)`: it patches the list and rescans once.
+- Stars: `modules/gallery/stars.py::StarStore`, file
+  `%LOCALAPPDATA%\OBSPlay\stars.json` (atomic, temp + `os.replace`), key is
+  `normcase(abspath)`. A star follows its file: rename / move / delete in the
+  panel and in `module._on_file_changed`, Smart Folders moves through `src` in
+  the `obs.file_organized` event; on scan `prune_missing` drops stars of files
+  that vanished inside the recordings folder (only if the folder is reachable).
+  The "Starred N" chip is always last in the chip row.
+- The storage card (`_StorageCard`) is visible only when
+  `gallery.quota_gb > 0`: a used/quota ring (amber from 75 %, grey below),
+  "Clean-up can free X". Candidates are unstarred, not `pending`, older than
+  `gallery.cleanup_days`. **Nothing is deleted automatically**: Review opens a
+  `confirm_delete_many` sheet with the list, and only confirming sends files to
+  the Recycle Bin. The module passes quota and days to `set_storage_policy` and
+  resends them on `config.on_change`.
+- Tile hover: 8 segments along the top light up in turn (3.6 s cycle) and a
+  glint sweeps across (1.4 s); one `_motion` precise_timer per panel, ticking
+  only while some tile is under the cursor.
 
-## Автозакрытие оверлея (легко сломать)
-Панель быстрого меню и панель галереи закрываются по потере фокуса
-(`_poll_focus`, `changeEvent`). Чтобы это не срабатывало не вовремя:
-- `_companions` — окна, которые держат панель живой, пока сфокусированы;
-- `_linked_companions` — закрываются **вместе** с панелью (там лежит плеер:
-  инвариант «закрылся оверлей — закрылся плеер»);
-- `is_busy()` у компаньона запрещает **авто**закрытие по потере фокуса (идёт
-  экспорт); явное закрытие оверлея (клик мимо, хоткей, крестик) закрывает
-  плеер с `force=True` всегда — экспорт продолжается без окна;
-- `set_drag_active()` / `set_modal_active()` — пауза автозакрытия на время
-  DnD или модального листа внутри оверлея.
+## Overlay auto-close (easy to break)
+The quick menu and gallery panels close when they lose focus (`_poll_focus`,
+`changeEvent`). To keep this from firing at the wrong time:
+- `_companions`: windows that keep the panel alive while they have focus;
+- `_linked_companions`: windows that close **together** with the panel (the
+  player is here: "overlay closed means player closed");
+- `is_busy()` on a companion blocks **auto**-close on focus loss (an export is
+  running); an explicit overlay close (click outside, hotkey, close button)
+  always closes the player with `force=True`, and the export continues without
+  a window;
+- `set_drag_active()` / `set_modal_active()` pause auto-close during DnD or a
+  modal sheet inside the overlay.
 
-## Контракт данных галереи
-`scanner.scan()` отдаёт список словарей:
+## Gallery data contract
+`scanner.scan()` returns a list of dicts:
 ```
 path, filename, game, size_bytes, mtime, mtime_dt, pixmap,
 duration_s, duration_str,
-kind: "video" | "image"     # image — PNG-кадр, сохранённый из плеера
-pending: bool               # опционально: плитка файла, который ffmpeg ещё пишет
+kind: "video" | "image"     # image: a PNG frame saved from the player
+pending: bool               # optional: tile of a file ffmpeg is still writing
 ```
-`kind` читать всегда как `v.get("kind", "video")` — синтетическая плитка экспорта
-это поле имеет, но сторонний код может собрать словарь без него.
-Плитки с `pending` нельзя открывать и перетаскивать.
-Звезды в словаре нет и не нужно: плитка спрашивает `StarStore.is_starred(path)`
-при отрисовке, так контракт `scan()` не меняется.
+Always read `kind` as `v.get("kind", "video")`: the synthetic export tile has
+the field, but other code may build a dict without it.
+`pending` tiles cannot be opened or dragged.
+The star is not in the dict and does not need to be: the tile asks
+`StarStore.is_starred(path)` when painting, so the `scan()` contract stays the
+same.
 
-## thumbnailer — три кэша, не один
-- `get_sync(path)` — миниатюра 360 px для плиток. **Никогда** не грузить сюда
-  1280 px: 262 клипа × 3,5 МБ = ~1 ГБ RSS, именно на этом приложение и пухло.
-- `get_poster(path)` / `request_poster(path, cb)` — кадр 1280 px для плеера,
-  генерируется по запросу. `get_poster` блокирующий, в UI звать асинхронную версию.
-- `request_scrub_frames(path, count, cb)` — кадры для превью при наведении.
-- Все кэши (миниатюры, постеры, scrub, волны, `durations_v1.json`) лежат в
-  `%LOCALAPPDATA%\OBSPlay\cache`, ключ включает путь, mtime и размер. При старте
-  фоновая чистка держит их в лимитах по размеру и возрасту.
-- Длительности подставляются прямо в `scan()`. Без этого кэша каждое
-  сканирование запускало ffprobe по всей библиотеке.
-- Фоновая работа идёт через пулы (миниатюры, постеры, scrub) и семафор `_SEM`,
-  а не поток на файл. Каждый ffmpeg/ffprobe попадает в общий kill-on-close job
-  (`winapi.assign_process_to_shared_job`): при падении OBSPlay они не остаются
-  сиротами. Перед каждым `-i` стоит `-protocol_whitelist file`.
+## thumbnailer: three caches, not one
+- `get_sync(path)`: 360 px thumbnails for tiles. **Never** load 1280 px here:
+  262 clips × 3.5 MB = ~1 GB RSS, which is exactly how the app used to bloat.
+- `get_poster(path)` / `request_poster(path, cb)`: a 1280 px frame for the
+  player, generated on demand. `get_poster` blocks; call the async version from
+  the UI.
+- `request_scrub_frames(path, count, cb)`: frames for the hover preview.
+- All caches (thumbnails, posters, scrub, waveforms, `durations_v1.json`) live
+  in `%LOCALAPPDATA%\OBSPlay\cache`; the key includes path, mtime and size. At
+  startup a background sweep keeps them within size and age limits.
+- Durations are filled in right inside `scan()`. Without this cache every scan
+  ran ffprobe over the whole library.
+- Background work goes through pools (thumbnails, posters, scrub) and the
+  `_SEM` semaphore, not a thread per file. Every ffmpeg/ffprobe joins the shared
+  kill-on-close job (`winapi.assign_process_to_shared_job`), so they are not
+  orphaned if OBSPlay crashes. Every `-i` is preceded by
+  `-protocol_whitelist file`.
 
-## Экспорт (trim / compress / кадр)
-- Плеер и редактор — **один экран**, режима «редактирования» нет. Под видео
-  и транспортом всегда таймлайн: ряд «Clip» (`_RangeScrubber`) — это и
-  полоса перемотки (клик/драг шлют те же `seek_started/seek/seek_ended`, что
-  тонкий `_Scrubber`), и ручки обрезки по краям (тонкие, пока выделения нет).
-  Тонкий `_Scrubber` виден только в полноэкранном режиме.
-- Раскладка как в макете: в шапке имя клипа, моно-строка «игра · длина ·
-  размер» (статусы вроде «Saving frame…» временно занимают её), справа
-  Save frame, папка, закрыть. Над таймлайном строка «TIMELINE In / Out /
-  длина · Clear» и подсказки клавиш; дорожки всегда развёрнуты.
-- Всё, что пересекает ряды таймлайна, рисует один `_TimelineOverlay` поверх
-  раскадровки и дорожек (мышь сквозь него): затемнение вне выделения, лаймовая
-  рамка с ручками-«язычками» снаружи, пунктир вниз по дорожкам, один плейхед
-  с шапочкой. `_RangeScrubber` рисует только кадры и hover-линию и шлёт
-  `changed`/`hovered`; дорожки своё затемнение и плейхед больше не рисуют.
-  Карточка кадра при наведении (`_HoverCard`) — отдельное окно-tooltip:
-  нативная поверхность видео перекрыла бы обычный дочерний виджет. По той же
-  причине транспорт (`_Osd`) и скругление углов видео (`_Corner` x4) — тоже
-  окна, принадлежащие плееру (Tool + no-activate: всегда над ним и не крадут
-  фокус). `_set_satellites` / `_place_satellites` держат их на месте; после
-  зума они включаются в `_after_zoom_in`, а снимок для призрака
-  (`_snapshot`) уже содержит их. В фуллскрине OSD и курсор прячутся через 2 с
-  неподвижности (`_osd_idle` / `_osd_wake`).
-- Область видео берёт пропорции клипа (`_aspect` из миниатюры, 1.2–2.6) и
-  отступы 20/18 px; в фуллскрине отступы снимаются.
-- Волна каждой дорожки нормализуется по её собственному пику
-  (`_WaveformView._gain`, пол 0.08): тихий микрофон тоже виден целиком.
-- Имена дорожек («Desktop + Mic», «Discord») берутся из OBS
-  (`core/track_names.py`): OBS в файл их не пишет (`SoundHandler`). k-й
-  аудиопоток = k-й включённый трек из `AdvOut/RecTracks`, подпись = входы,
-  отмеченные на этом треке в Advanced Audio Properties. Захваты игры/окна с
-  выключенным `capture_audio` пропускаются — иначе они висят на всех треках.
-  Раскладка снимается на `obs.replay_buffer_saved` / `obs.recording_stopped`
-  (в рабочем потоке: шина зовёт обработчики из потока websocket) и хранится в
-  `%LOCALAPPDATA%\OBSPlay\track_names.json` по **имени** файла — Smart Folders
-  переносит, не переименовывает. Экспорты наследуют подписи источника
-  (`derive`, по `_ExportJob.audio_layout`); старые клипы без снимка берут
-  текущую раскладку (`refresh` при каждом подключении).
-- Выделение: ручки или I / O по плейхеду; Esc снимает по уровням:
-  фуллскрин -> выделение -> закрытие плеера (фокус возвращается в боковое меню
-  или панель галереи). Зажатие Space временно включает скорость 2×.
-- Панель экспорта (`_EditPanel.sidebar` в `_Slot`) всегда справа от видео в
-  оконном режиме. Полноэкранный режим — только просмотр: таймлайн и панель
-  уходят, выделение не ограничивает проигрывание.
-- Одна кнопка Export: полный диапазон + пресет с перекодированием -> задание
-  `compress` (папка и имя как раньше), иначе — `trim` (Insta = stream copy).
-- Очередь живёт в `_EditPanel` (`_ExportJob`, `_enqueue`, `_start_next`,
-  `_cancel_active`, `_cancel_queued`). Второй экспорт встаёт в очередь, а не теряется.
-- Выходной путь выбирается в момент старта задания, а не постановки в очередь —
-  иначе два одинаковых задания разрешились бы в одно имя.
-- Наружу уходят колбэки `_export_start_cb(out, src, dur)`, `*_progress_cb(out, pct)`,
-  `*_done_cb(out, ok)`. Прогресс тегируется **выходным** файлом, а не исходником:
-  на этом строится плитка нового клипа в галерее (`_pending_export` в `module.py`).
-- Отмена = `ok=False` наружу, ffmpeg terminate, недописанный файл удаляется.
-- Превью звука повторяет то, что обычный плеер сыграет из экспорта
-  (`_preview_plan`): все дорожки отмечены -> первая (экспорт хранит их
-  раздельно, плееры открывают первую); одна -> она; подмножество >= 2 -> тот
-  же `amix` (`preview_mix.amix_filter`), отрендеренный во временный FLAC и
-  сыгранный вторым `QMediaPlayer` (`AudioFollower`), ведомым видео; у самого
-  видео звук при этом `-1`. **Не смешивать «все»**: в раскладке OBS дорожка 1
-  — общий микс (Desktop + Mic, а Desktop уже несёт игру и Discord), остальные
-  — стемы того же звука; смесь всех удваивает звук. Кнопок «послушать одну»
-  нет — убраны.
-  Пока ждём конца peak-экстракции, превью молчит (`_route_pending`).
+## Export (trim / compress / frame)
+- Player and editor are **one screen**; there is no "edit mode". Under the
+  video and transport there is always a timeline: the "Clip" row
+  (`_RangeScrubber`) is both the seek bar (click/drag send the same
+  `seek_started/seek/seek_ended` as the thin `_Scrubber`) and the trim handles
+  at its edges (thin while there is no selection). The thin `_Scrubber` is
+  visible only in fullscreen.
+- Layout as in the mockup: the header has the clip name, a mono line
+  "game · length · size" (statuses like "Saving frame…" temporarily take it
+  over), and on the right Save frame, folder, close. Above the timeline is the
+  line "TIMELINE In / Out / length · Clear" and key hints; tracks are always
+  expanded.
+- Everything that crosses timeline rows is drawn by one `_TimelineOverlay` on
+  top of the filmstrip and tracks (mouse passes through it): dimming outside
+  the selection, a lime frame with tab handles outside, a dashed line down the
+  tracks, one playhead with a knob. `_RangeScrubber` draws only frames and the
+  hover line and emits `changed`/`hovered`; tracks no longer draw their own dim
+  or playhead.
+  The hover frame card (`_HoverCard`) is a separate tooltip window: the native
+  video surface would cover a regular child widget. For the same reason the
+  transport (`_Osd`) and the video corner rounding (`_Corner` x4) are windows
+  owned by the player (Tool + no-activate: always above it and never steal
+  focus). `_set_satellites` / `_place_satellites` keep them in place; after the
+  zoom they are enabled in `_after_zoom_in`, and the ghost snapshot
+  (`_snapshot`) already contains them. In fullscreen the OSD and cursor hide
+  after 2 s without movement (`_osd_idle` / `_osd_wake`).
+- The video area takes the clip's aspect ratio (`_aspect` from the thumbnail,
+  1.2–2.6) with 20/18 px margins; fullscreen drops the margins.
+- Each track's waveform is normalized to its own peak (`_WaveformView._gain`,
+  floor 0.08), so a quiet microphone is still fully visible.
+- Track names ("Desktop + Mic", "Discord") come from OBS
+  (`core/track_names.py`), which does not write them into the file
+  (`SoundHandler`). The k-th audio stream is the k-th enabled track in
+  `AdvOut/RecTracks`; its label is the inputs ticked for that track in Advanced
+  Audio Properties. Game/window captures with `capture_audio` off are skipped,
+  otherwise they hang on every track. The layout is captured on
+  `obs.replay_buffer_saved` / `obs.recording_stopped` (on a worker thread: the
+  bus calls handlers from the websocket thread) and stored in
+  `%LOCALAPPDATA%\OBSPlay\track_names.json` by file **name**, because Smart
+  Folders moves files without renaming them. Exports inherit the source labels
+  (`derive`, via `_ExportJob.audio_layout`); old clips without a snapshot use
+  the current layout (`refresh` on every connect).
+- Selection: handles or I / O at the playhead; Esc clears in levels:
+  fullscreen -> selection -> close player (focus returns to the side menu or
+  the gallery panel). Holding Space temporarily plays at 2×.
+- The export panel (`_EditPanel.sidebar` in `_Slot`) is always to the right of
+  the video in windowed mode. Fullscreen is view-only: the timeline and panel
+  go away, and the selection does not limit playback.
+- One Export button: full range + a re-encoding preset -> a `compress` job
+  (folder and name as before), otherwise `trim` (Insta = stream copy).
+- The queue lives in `_EditPanel` (`_ExportJob`, `_enqueue`, `_start_next`,
+  `_cancel_active`, `_cancel_queued`). A second export is queued, not lost.
+- The output path is chosen when the job starts, not when it is queued;
+  otherwise two identical jobs would resolve to the same name.
+- Callbacks going out: `_export_start_cb(out, src, dur)`,
+  `*_progress_cb(out, pct)`, `*_done_cb(out, ok)`. Progress is tagged with the
+  **output** file, not the source: the new clip's tile in the gallery relies on
+  this (`_pending_export` in `module.py`).
+- Cancel = `ok=False` outward, ffmpeg terminate, the partial file is deleted.
+- The audio preview matches what a regular player will play from the export
+  (`_preview_plan`): all tracks ticked -> the first one (the export keeps them
+  separate, and players open the first); one -> that one; a subset of 2 or
+  more -> the same `amix` (`preview_mix.amix_filter`), rendered into a
+  temporary FLAC and played by a second `QMediaPlayer` (`AudioFollower`) slaved
+  to the video, with the video's own audio set to `-1`. **Do not mix "all"**:
+  in the OBS layout track 1 is the full mix (Desktop + Mic, and Desktop already
+  carries the game and Discord), the others are stems of the same sound, so
+  mixing all of them doubles the audio. There are no "listen to one" buttons;
+  they were removed.
+  While peak extraction is still running, the preview is silent
+  (`_route_pending`).
 
-## Окно настроек (автосохранение)
-- Кнопок Save/Close нет: любое изменение контрола -> `_touch` -> дебаунс
-  400 мс -> `_commit`: `config.update` всех секций, `config.save()` и
-  `config.notify_watchers()` (save() перебазирует mtime, поллер изменение
-  не увидит). Лаймовая вспышка «Saved automatically» — `_SavedBadge.flash`.
-  Без изменений (`_last_values`) ничего не пишется. Скрытие окна сбрасывает
-  ожидающий дебаунс.
-- Папка записей и длина реплея уходят в OBS сразу (`SetRecordDirectory` в
-  фоне, `SetProfileParameter RecRBTime`); без websocket — фоновый
-  `obs_setup.write_profile` (он гоняет пробы энкодеров, в UI-потоке нельзя).
-- Качество и fps OBS читает только при старте: изменение **не** перезапускает
-  OBS, а поднимает янтарный баннер (`_RestartBanner`). «Later» прячет его,
-  изменение остаётся pending (янтарная точка у Recording); «Restart OBS» в
-  фоне пишет профиль и **потом** зовёт `obs_launcher.restart()`.
-- Хоткеи и флаги Enabled у оверлеев применяются после перезапуска OBSPlay —
-  в строках так и написано, не обещать «сразу».
-- Поиск фильтрует записи карточек (`Card.add(widget, search_text)`) на всех
-  страницах, прыгает на первую страницу с совпадением; Esc очищает.
-- Сетка карточек (`_CardGrid`): две колонки, одна при ширине < 820 px.
-  `relayout` из `resizeEvent` только через `singleShot(0)`: ресайз приходит
-  посреди отрисовки opacity-эффекта `anim.rise`, а relayout эти эффекты
-  снимает — синхронно это падало access violation. По той же причине
-  `Disclosure.about_to_toggle` останавливает rise страницы перед раскрытием.
-- Контролы в `ui/controls.py` рисуются сами (не QSS): `Switch`, `Segmented`
-  (скользящая плашка), `Card`, `ScreenPicker` (плитка на каждый монитор в
-  порядке `QApplication.screens()`, углы и мини-тост на петле 4 с, таймер
-  только пока виден), `HotkeyEdit` (клавиши-капсулы, «слушает» с пульсом),
-  `Disclosure`. Размеры шрифта в QSS — только целые px: дробные Qt молча
-  выкидывает. Тестовый тост — `NotificationsModule.show_test` (мимо шины,
-  чтобы галерея/смарт-папки не приняли его за сохранение).
+## Settings window (autosave)
+- There are no Save/Close buttons: any control change -> `_touch` -> 400 ms
+  debounce -> `_commit`: `config.update` of every section, `config.save()` and
+  `config.notify_watchers()` (save() rebases the mtime, so the poller would not
+  see the change). The lime "Saved automatically" flash is
+  `_SavedBadge.flash`. Nothing is written without changes (`_last_values`).
+  Hiding the window flushes the pending debounce.
+- The recordings folder and replay length go to OBS immediately
+  (`SetRecordDirectory` in the background, `SetProfileParameter RecRBTime`);
+  without the websocket it is a background `obs_setup.write_profile` (it runs
+  encoder probes, so not on the UI thread).
+- OBS reads quality and fps only at startup: a change does **not** restart OBS
+  but raises an amber banner (`_RestartBanner`). "Later" hides it and the change
+  stays pending (an amber dot next to Recording); "Restart OBS" writes the
+  profile in the background and **then** calls `obs_launcher.restart()`.
+- Hotkeys and the Enabled flags of overlays apply after restarting OBSPlay; the
+  rows say so, do not promise "immediately".
+- Search filters card entries (`Card.add(widget, search_text)`) on every page,
+  jumps to the first page with a match; Esc clears it.
+- The card grid (`_CardGrid`): two columns, one below 820 px width. `relayout`
+  from `resizeEvent` only via `singleShot(0)`: the resize arrives in the middle
+  of painting the `anim.rise` opacity effect, and relayout removes those
+  effects; doing it synchronously crashed with an access violation. For the
+  same reason `Disclosure.about_to_toggle` stops the page's rise before
+  expanding.
+- Controls in `ui/controls.py` paint themselves (not QSS): `Switch`,
+  `Segmented` (sliding highlight), `Card`, `ScreenPicker` (a tile per monitor in
+  `QApplication.screens()` order, corners and a mini toast on a 4 s loop, the
+  timer runs only while visible), `HotkeyEdit` (key caps, "listening" with a
+  pulse), `Disclosure`. QSS font sizes must be whole px: Qt silently drops
+  fractional ones. The test toast is `NotificationsModule.show_test` (bypasses
+  the bus so the gallery and Smart Folders do not take it for a save).
 
-## Защита от разрушительных действий
-Instant Replay выключается **удержанием** «Hold to disable» 1,2 с
-(`_HoldButton` в `menu.py`): заливка растёт, пока кнопка зажата; отпускание,
-уход курсора, закрытие меню или остановка буфера извне — отмена, заливка
-стекает. Одиночный или двойной клик выключить буфер больше не может.
-Включение — один клик: гейт только на разрушительном направлении.
-Хоткей `toggle_replay_buffer` удержание не поддерживает (RegisterHotKey не
-даёт key-up), поэтому по умолчанию пуст, а в настройках прямо сказано, что он
-выключает буфер без вопросов.
+## Guarding destructive actions
+Instant Replay is turned off by **holding** "Hold to disable" for 1.2 s
+(`_HoldButton` in `menu.py`): the fill grows while the button is held; release,
+moving the cursor away, closing the menu or the buffer stopping externally
+cancels it and the fill drains. A single or double click can no longer turn the
+buffer off. Turning it on is one click: the gate is only on the destructive
+direction. The `toggle_replay_buffer` hotkey cannot do a hold (RegisterHotKey
+gives no key-up), so it is empty by default, and settings say plainly that it
+turns the buffer off without asking.
 
-## Модули — статус
-| # | Модуль | Статус |
+## Modules: status
+| # | Module | Status |
 |---|--------|--------|
 | 1 | Notifications Overlay | ✅ |
-| 2 | Status Indicator | ✅ (показывает и прогресс экспорта) |
+| 2 | Status Indicator | ✅ (also shows export progress) |
 | 3 | Smart Folders | ✅ |
-| 4 | Gallery + плеер + редактор | ✅ |
-| 5 | Hotkey HUD | 📋 не начат |
-| 6 | Performance Monitor | 📋 не начат |
+| 4 | Gallery + player + editor | ✅ |
+| 5 | Hotkey HUD | 📋 not started |
+| 6 | Performance Monitor | 📋 not started |
 
-## Известные грабли
-- `→` и прочий не-ASCII в `print()` падает на cp1252-консоли — писать `->`.
-- Python 3.14 не тянет PyQt6 в этом окружении; нужен 3.11.
-- `shutil.move` на Windows при `WinError 32` **молча копирует** и не удаляет
-  исходник — так библиотека обросла дублями на 26 ГБ. Любой перенос клипа идёт
-  через `core/fileops.move_file` (rename без перезаписи, ретраи WinError 32,
-  между дисками копия в уникальный `.part`). Не возвращать `shutil.move`.
-- Кнопки меню (`_Pressable`) срабатывают по **отпусканию** внутри себя —
-  промах исправляется, если увести курсор до отпускания. Не менять на press.
-- Переход «плитка ↔ плеер» анимирует окно-призрак (`ui/zoom.py`), а не сам
-  плеер: ресайз `QVideoWidget` каждый кадр дёргается. Плитка, открывающая
-  плеер, обязана вызвать `zoom.remember_origin` до `on_play`.
+## Known pitfalls
+- `→` and other non-ASCII in `print()` crash on a cp1252 console; write `->`.
+- Python 3.14 cannot run PyQt6 in this environment; 3.11 is required.
+- On Windows `shutil.move` hitting `WinError 32` **silently copies** and leaves
+  the source behind; that is how the library grew 26 GB of duplicates. Every
+  clip move goes through `core/fileops.move_file` (rename without overwrite,
+  WinError 32 retries, across drives a copy to a unique `.part`). Do not bring
+  back `shutil.move`.
+- Menu buttons (`_Pressable`) fire on **release** inside themselves: a misclick
+  is undone by moving the cursor away before releasing. Do not change to press.
+- The tile <-> player transition animates a ghost window (`ui/zoom.py`), not
+  the player itself: resizing a `QVideoWidget` every frame stutters. A tile that
+  opens the player must call `zoom.remember_origin` before `on_play`.
 
-## Тесты
-Unit-тесты лежат в `tests/` и покрывают миграцию/атомарность настроек,
-snapshot/restore OBS и криптографический контракт update feed:
+## Tests
+Unit tests live in `tests/` and cover settings migration/atomicity, OBS
+snapshot/restore and the cryptographic contract of the update feed:
 
 ```bash
 py -3.11 -m unittest discover -s tests -v
 ```
 
-`tests/test_app_smoke.py` запускает `tests/app_smoke.py` в отдельном процессе:
-все модули поднимаются против поддельного OBS, с временными LOCALAPPDATA и
-папкой записей, и проходят галерею, плеер, экспорт, кадр и остановку. Он ловит
-то, что юнит-тесты пропускают: вызов удалённого метода из другого модуля,
-несуществующую перегрузку Qt. Нужен бандловый ffmpeg из `vendor/bin`.
+`tests/test_app_smoke.py` runs `tests/app_smoke.py` in a separate process:
+every module starts against a fake OBS, with temporary LOCALAPPDATA and
+recordings folder, and goes through the gallery, player, export, frame save and
+shutdown. It catches what unit tests miss: calling a removed method from
+another module, a Qt overload that does not exist. It needs the bundled ffmpeg
+from `vendor/bin`.
 
-Для UI по-прежнему используются offscreen-проверки:
+UI checks still use offscreen runs:
 ```python
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, r"D:\projects\OBSPlay")
 ```
-и прогон через `py -3.11`. Так покрыты: связка оверлей↔плеер, фуллскрин,
-плитка экспорта, очередь и отмена, SAFE-01, сортировка, переименование,
-экспорт кадра, hover-превью, переезд файлов в Smart Folders, звёзды и чип
-Starred, массовые Star / Compress / Move to…, карточка хранилища и Review.
+run with `py -3.11`. Covered this way: overlay <-> player linkage, fullscreen,
+the export tile, queue and cancel, SAFE-01, sorting, rename, frame export,
+hover preview, Smart Folders moves, stars and the Starred chip, bulk Star /
+Compress / Move to…, the storage card and Review.
 
-## Что дальше (из аудита)
-Не сделано осознанно: вкладка Gallery в настройках (ждёт переноса настроек из
-OBS), автоочистка библиотеки по квоте (есть только ручной Review в карточке
-хранилища — и так и должно остаться), автоскрытие контролов в фуллскрине.
+## What's next (from the audit)
+Deliberately not done: a Gallery tab in settings (waits for moving settings out
+of OBS), automatic library clean-up by quota (there is only the manual Review in
+the storage card, and it should stay that way), auto-hiding controls in
+fullscreen.
 
-Редизайн по макету перенесён целиком: меню, тосты, капсула, галерея с
-мультивыбором, плеер с единой шкалой, настройки, мастер. Мастер блокирует
-Browse / Locate OBS / Cancel, пока идёт настройка, — иначе папка или путь к OBS
-менялись под работающим воркером.
+The redesign to the earlier (lime) Claude Design mockup was ported in full:
+menu, toasts, capsule, gallery with multi-select, player with a single
+timeline, settings, wizard. The wizard locks Browse / Locate OBS / Cancel while
+setup is running; otherwise the folder or the OBS path changed under a running
+worker.
