@@ -16,7 +16,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QPixmap, QPalette,
-    QPolygon, QShortcut, QKeySequence,
+    QPolygon, QShortcut, QKeySequence, QCursor,
 )
 from PyQt6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel,
@@ -37,29 +37,37 @@ from modules.gallery import preview_mix as _mix
 from modules.gallery import thumbnailer as _thumbnailer
 from modules.gallery.track_lane import _AudioTrackLane, LANE_H
 from modules.gallery.thumbnailer import _find_ffmpeg
-from core import winapi as _winapi
+from core import fileops as _fileops, paths as _paths, winapi as _winapi
 from ui import anim as _anim, tokens as _tok, zoom as _zoom
 
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _BG     = QColor(14, 16, 19)      # tokens.WINDOW
 _HDR_BG = QColor(14, 16, 19)
-_BAR_BG = QColor(17, 19, 23)
 _EDT_BG = QColor(18, 20, 24)
 _F      = "font-family: 'Segoe UI', sans-serif;"
 _AUDIO_MAX_LANES = 4            # lanes shown before the list scrolls
-_EXPORT_FOLDERS = {"trimmed", "compressed", "frames"}   # export subfolders
+_EXPORT_FOLDERS = {"trimmed", "compressed", "screenshots"}   # export subfolders
 _SIDEBAR_W = 360                # export panel to the right of the video
 _TL_LABEL_W = 148               # timeline label column — lines the filmstrip
 _TL_TAIL_W = 30                 # up with the waveforms in track_lane.py (160 / 42 px)
-_TL_CHROME = 92                 # timeline header + preview hint + margins
 _QWIDGETSIZE_MAX = 16777215     # Qt's QWIDGETSIZE_MAX — undoes setFixedSize()
 _SEEK_STEP_S = 5.0              # arrow-key jump
-_SEEK_STEP_MS = 5000            # arrow-key jump
 _SCRUB_SEEK_INTERVAL_MS = 33     # coalesced preview seeks (~30 fps)
 _SCRUB_PREVIEW_QUANTUM_MS = 200  # nearby positions share a cached preview
 _SCRUB_PREVIEW_CACHE_SIZE = 16
 _PLAYBACK_RATES = (0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0,
                    3.0, 4.0, 6.0, 8.0, 10.0)
+_SPACE_HOLD_MS = 220             # hold Space this long -> temporary 2x playback
+_SPACE_HOLD_RATE = 2.0
+_FS_MOUSE_POLL_MS = 50           # fullscreen cursor motion fallback for native video
+_SPEED_LBL_NORMAL = (
+    "color: #F2F4F5; font-size: 12px; background: rgba(255,255,255,20);"
+    " border-radius: 6px; padding: 3px; font-family: 'Cascadia Mono', Consolas, monospace;"
+)
+_SPEED_LBL_BOOST = (
+    "color: #C6F432; font-size: 12px; background: rgba(198,244,50,28);"
+    " border-radius: 6px; padding: 3px; font-family: 'Cascadia Mono', Consolas, monospace;"
+)
 _TIME_RE = re.compile(rb"time=(\d+):(\d+):([\d.]+)")
 
 
@@ -75,21 +83,15 @@ def _fmt_ms(ms: int) -> str:
 # instead of prompting the user with a file dialog.
 # ---------------------------------------------------------------------------
 
-_CONFIG_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    "config.json",
-)
-
-
 def _recordings_root(source_path: str) -> str:
     """Return the OBS recordings root, falling back to the source's parent."""
     try:
-        with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
+        with open(_paths.config_path(), "r", encoding="utf-8") as f:
             cfg = json.load(f)
         root = (cfg.get("gallery") or {}).get("recordings_path", "")
         if root and os.path.isdir(root):
             return root
-    except Exception:
+    except (OSError, ValueError, AttributeError):
         pass
     return os.path.dirname(source_path)
 
@@ -324,8 +326,8 @@ class _Scrubber(QWidget):
     def set_trim(self, in_ms: int, out_ms: int) -> None:
         """Confine the playhead to [in_ms, out_ms] and mark the range on screen.
 
-        A set range is always a hard limit: the caller only sets it while the
-        Trim tab is on screen, where everything outside the selection is dead.
+        A set range is a hard limit: in the windowed player everything outside
+        the selection is dead.  Fullscreen clears it (watching, not editing).
         """
         self._trim_in_ms  = in_ms
         self._trim_out_ms = out_ms
@@ -616,7 +618,7 @@ class _RangeScrubber(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Edit panel (trim + compress tabs)
+# Edit panel (timeline selection + export presets)
 # ---------------------------------------------------------------------------
 
 # (label, crf, size_factor_vs_source, quality_note, shakal_opts)
@@ -638,7 +640,6 @@ _PRESETS = [
 # those entries are also used by Compress, where a no-reencode mode makes no
 # sense.  None is the sentinel stored in _trim_crf for this mode.
 _INSTA_TRIM_LABEL = "Insta"
-_INSTA_TRIM_NOTE = "instant · original quality · no re-encode"
 
 
 def _shakal_opts(crf: int) -> dict | None:
@@ -965,13 +966,11 @@ class _EditPanel(QWidget):
     # Signals for thread-safe UI updates from background threads
     _sig_status      = pyqtSignal(str)
     _sig_progress    = pyqtSignal(int)
-    _sig_export_done = pyqtSignal(str, bool, str)  # message, ok, path  (compress)
     _sig_trim_progress = pyqtSignal(int)           # pct  (trim)
-    _sig_trim_done   = pyqtSignal(str, bool, str)  # message, ok, path  (trim)
     _sig_job_done    = pyqtSignal(object, bool)    # _ExportJob, ok
     _sig_tracks      = pyqtSignal(str, list)       # path, list[track dict]
     _sig_peaks       = pyqtSignal(str, int, list)  # path, audio_index, peaks
-    _sig_frames      = pyqtSignal(str, object)     # path, list[QPixmap] filmstrip
+    _sig_frames      = pyqtSignal(str, object)     # path, list[QImage] filmstrip
 
     def __init__(self, player: "VideoPlayer") -> None:
         super().__init__()
@@ -997,13 +996,10 @@ class _EditPanel(QWidget):
         # The playhead seeds the trim-in point once per loaded video.  Moving
         # between edit tabs must not overwrite the selection the user already
         # saw or adjusted.
-        self._trim_in_initialized = False
 
         self._sig_status.connect(self._apply_status)
         self._sig_progress.connect(self._apply_progress)
-        self._sig_export_done.connect(self._apply_done)
         self._sig_trim_progress.connect(self._apply_trim_progress)
-        self._sig_trim_done.connect(self._apply_trim_done)
         self._sig_job_done.connect(self._on_job_done)
         self._sig_tracks.connect(self._on_tracks_ready)
         self._sig_peaks.connect(self._on_peaks_ready)
@@ -1079,7 +1075,6 @@ class _EditPanel(QWidget):
         video_row.addSpacing(_TL_TAIL_W)
         root.addLayout(video_row)
 
-        self._lanes_open = True       # tracks are always on the timeline
         self._lanes_box = QWidget(); _solid_bg(self._lanes_box, _EDT_BG)
         self._lanes_lay = QVBoxLayout(self._lanes_box)
         self._lanes_lay.setContentsMargins(0, 0, 0, 0)
@@ -1109,7 +1104,6 @@ class _EditPanel(QWidget):
 
         self._trim_crf = 26
         self._crf = 26
-        self._size_estimates: dict = {}
         self.sidebar = self._build_sidebar()
         self._select_trim_preset(26)  # default: Balanced
         self.setFixedHeight(self.preferred_height())
@@ -1243,9 +1237,6 @@ class _EditPanel(QWidget):
         lanes = min(len(self._lanes), _AUDIO_MAX_LANES)
         return 12 + 22 + 8 + 56 + (8 + lanes * (LANE_H + 2) if lanes else 0) + 8 + 16 + 12
 
-    def _sync_audio_btn(self) -> None:
-        pass                          # (the fold-out row is gone: tracks always show)
-
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
         QTimer.singleShot(0, self._overlay.place)
@@ -1281,7 +1272,6 @@ class _EditPanel(QWidget):
             rs.set_in(0)
         rs.set_out(ms)
         self._update_dur_label()
-        self._sync_lane_trim()
         self._player._sync_scrubber_trim()
 
     # ── Track loading (called from VideoPlayer.load) ──────────────────────────
@@ -1289,19 +1279,16 @@ class _EditPanel(QWidget):
     def load_tracks(self, path: str, dur_ms: int) -> None:
         self._tracks      = []
         self._tracks_path = path
+        self._peaks_in_flight = 0
         self._mixer.clear()                # VideoPlayer.load detached the follower
         self._mix_failed.clear()
         self._clear_lanes()
-        self._sync_audio_btn()
         self.setFixedHeight(self.preferred_height())
         self._audio_hint.setText("Analysing audio tracks…")
         self._range_scrubber.set_frames([], self._player._video_info.get("pixmap"))
-        fn = getattr(_thumbnailer, "request_scrub_frames", None)
-        if callable(fn) and path:
-            try:
-                fn(path, 12, lambda p, frames: self._sig_frames.emit(p, list(frames or [])))
-            except Exception:
-                pass
+        if path:
+            _thumbnailer.request_scrub_frames(
+                path, 12, lambda p, frames: self._sig_frames.emit(p, list(frames or [])))
 
         def _work():
             tracks = _audio.probe_tracks(path)
@@ -1338,28 +1325,34 @@ class _EditPanel(QWidget):
         scroll_w = 6 if len(self._lanes) > _AUDIO_MAX_LANES else 0
         for lane in self._lanes:
             lane.set_tail(30 - scroll_w)
-        self._sync_lane_trim()
-        self._update_keep_lock()
         self._refresh_audio_preview()
-        self._sync_audio_btn()
         self.setFixedHeight(self.preferred_height())
         self._player._resize_for_edit()
         QTimer.singleShot(0, self._overlay.place)
         QTimer.singleShot(400, self._overlay.place)     # after the height animation
 
-        dur_s = dur / 1000.0
+        # Counts only this clip's jobs: load_tracks() resets it, and results
+        # for a clip the user already left are dropped in _on_peaks_ready.
         self._peaks_in_flight = len(tracks)
         for t in tracks:
             ai = t["audio_index"]
 
-            def _work(ai=ai, p=path, ds=dur_s):
-                env = _audio.extract_peaks(p, ai, ds)
+            def _work(ai=ai, p=path):
+                env = None
+                try:
+                    env = _audio.extract_peaks(
+                        p, ai, is_stale=lambda: p != self._tracks_path)
+                except Exception as exc:
+                    print(f"[Player] peak extraction failed: {exc}")
+                # Always answer, or the preview would stay muted waiting.
                 self._sig_peaks.emit(p, ai, (env or {}).get("peaks", []))
             threading.Thread(target=_work, daemon=True, name=f"Peaks{ai}").start()
 
     def _on_frames_ready(self, path: str, frames) -> None:
-        if path == self._tracks_path:
-            self._range_scrubber.set_frames(frames)
+        if path != self._tracks_path:
+            return
+        pixmaps = [px for px in map(_thumbnailer.to_pixmap, frames or []) if px is not None]
+        self._range_scrubber.set_frames(pixmaps)
 
     def _on_peaks_ready(self, path: str, audio_index: int, peaks: list) -> None:
         if path != self._tracks_path:
@@ -1377,22 +1370,16 @@ class _EditPanel(QWidget):
                 break
 
     def _on_lane_seek(self, ms: int) -> None:
-        if self._player._player:
-            self._player._player.setPosition(ms)
-        self.set_lane_position(ms)
+        # Same entry point as every other seek: clamped to the selection, and
+        # the playhead overlay follows through positionChanged.
+        self._player._seek_to(ms)
 
     def _on_keep_changed(self, audio_index: int, kept: bool) -> None:
         for lane in self._lanes:
             if lane.audio_index == audio_index:
                 lane.set_kept(kept)
                 break
-        self._update_keep_lock()
         self._refresh_audio_preview()
-
-    def _update_keep_lock(self) -> None:
-        """Every track may be excluded; an empty selection exports no audio."""
-        for lane in self._lanes:
-            lane.set_keep_enabled(True)
 
     def reapply_audible(self) -> None:
         """Re-route preview audio once the media is loaded (audioTracks now exist)."""
@@ -1480,23 +1467,13 @@ class _EditPanel(QWidget):
             self._audio_hint.setText(f"Preview plays {listening}   ·   {exp}")
         self._update_summary()
 
-    def _sync_lane_trim(self) -> None:
-        in_ms  = self._range_scrubber.get_in()
-        out_ms = self._range_scrubber.get_out()
-        for lane in self._lanes:
-            lane.set_trim(in_ms, out_ms)
-
-    def set_lane_position(self, ms: int) -> None:
-        for lane in self._lanes:
-            lane.set_position(ms)
-
     # ── ffmpeg audio mapping (shared by trim + compress) ──────────────────────
 
     def _build_audio_args(self, reencode_audio: bool,
                           shakal: dict | None = None) -> list[str]:
         """
         Build the audio portion of an ffmpeg command from the kept tracks:
-          * no track info        -> legacy default (encode default audio to aac)
+          * no track info        -> encode the default audio stream to aac
           * no tracks kept       -> video only, with audio explicitly disabled
           * all tracks kept      -> keep every stream as-is, separate (copy)
           * exactly one kept     -> map just that stream
@@ -1563,29 +1540,6 @@ class _EditPanel(QWidget):
                                     color: rgba(255,255,255,90); }}
         """
 
-    def _danger_style(self) -> str:
-        return f"""
-            QPushButton {{
-                background: rgba(255,92,64,40);
-                border: 1px solid rgba(255,92,64,90);
-                border-radius: 8px; color: #FF8A73;
-                font-size: 11px; font-weight: 600; padding: 0 10px; {_F}
-            }}
-            QPushButton:hover {{ background: rgba(255,92,64,70); }}
-        """
-
-    def _preset_style(self, active: bool) -> str:
-        return f"""
-            QPushButton {{
-                background: {'rgba(198,244,50,18)' if active else 'rgba(255,255,255,8)'};
-                border: 1px solid {'#C6F432' if active else 'rgba(255,255,255,22)'};
-                border-radius: 9px;
-                color: {'#F2F4F5' if active else 'rgba(255,255,255,165)'};
-                font-size: 11px; padding: 0 10px; {_F}
-            }}
-            QPushButton:hover {{ background: rgba(255,255,255,20); }}
-        """
-
     # ── Preset selection ──────────────────────────────────────────────────────
 
     def _select_trim_preset(self, crf: "int | None") -> None:
@@ -1597,9 +1551,6 @@ class _EditPanel(QWidget):
         for card, c in self._preset_cards:
             card.set_checked(c == crf)
         self._update_size_estimates()
-
-    def _select_preset(self, crf: int) -> None:
-        self._select_trim_preset(crf)
 
     def _range_ms(self) -> "tuple[int, int, int]":
         rs = self._range_scrubber
@@ -1625,12 +1576,7 @@ class _EditPanel(QWidget):
                     out = (src_bps * factor + 128_000) * sel_s / 8
                 mb = out / 1_000_000
                 card.set_estimate(f"~{mb:.0f} MB" if mb >= 10 else f"~{mb:.1f} MB")
-                if crf is not None:
-                    self._size_estimates[crf] = max(1, int(mb))
         self._update_summary()
-
-    def _refresh_desc(self) -> None:
-        self._update_size_estimates()
 
     def _mix_text(self) -> str:
         if not self._lanes:
@@ -1665,24 +1611,14 @@ class _EditPanel(QWidget):
         self._update_size_estimates()
         for lane in self._lanes:
             lane.set_duration(ms)
-        self._sync_lane_trim()
 
     def reset_trim(self) -> None:
         rs = self._range_scrubber
         rs._in_ms  = 0
         rs._out_ms = rs._dur_ms
-        self._trim_in_initialized = False
         rs.update()
         self._update_dur_label()
         self._player._sync_scrubber_trim()
-        self._sync_lane_trim()
-
-    def initialize_trim_in_from_position(self, ms: int) -> None:
-        """Seed trim-in from the playhead once for the currently loaded video."""
-        if self._trim_in_initialized or self._range_scrubber._dur_ms <= 0:
-            return
-        self.set_trim_in_from_position(ms)
-        self._trim_in_initialized = True
 
     def set_trim_in_from_position(self, ms: int) -> None:
         """Arm the trim range at the frame the user is currently viewing."""
@@ -1695,14 +1631,12 @@ class _EditPanel(QWidget):
             rs.set_out(rs._dur_ms)
         rs.set_in(ms)
         self._update_dur_label()
-        self._sync_lane_trim()
 
     def set_position(self, ms: int) -> None:
         self._range_scrubber.set_position(ms)      # the overlay follows
 
     def get_trim_in(self)  -> int: return self._range_scrubber.get_in()
     def get_trim_out(self) -> int: return self._range_scrubber.get_out()
-    def is_trim_active(self) -> bool: return True
 
     def _on_handle_moved(self, ms: int) -> None:
         if self._player._player:
@@ -1710,7 +1644,6 @@ class _EditPanel(QWidget):
         self._update_dur_label()
 
         self._player._sync_scrubber_trim()
-        self._sync_lane_trim()
 
     def _update_dur_label(self) -> None:
         a, b, dur = self._range_ms()
@@ -1727,8 +1660,8 @@ class _EditPanel(QWidget):
             hook()
 
     def _do_export(self) -> None:
-        """One button: a full-range re-encode is a Compress job (same file
-        naming and folder as before); anything else is a Trim job."""
+        """One button: a full-range re-encode is a Compress job (written to
+        compressed/); anything else is a Trim job (trimmed/)."""
         if self._trim_crf is not None and self._is_full_range():
             self._crf = self._trim_crf
             self._do_compress()
@@ -1750,7 +1683,7 @@ class _EditPanel(QWidget):
         # (or we're crunching it for the Shakal preset)
         if insta and not self._tracks:
             # Track probing is asynchronous.  Preserve every audio stream even
-            # if the user exports before the Audio tab has finished loading.
+            # if the user exports before the track lanes have loaded.
             audio_args = ["-map", "0:v:0", "-map", "0:a?", "-c:a", "copy"]
         else:
             audio_args = self._build_audio_args(reencode_audio=False, shakal=shakal)
@@ -1857,9 +1790,15 @@ class _EditPanel(QWidget):
             self._refresh_queue_bar()
             return
         job = self._queue.pop(0)
+        try:
+            folder = _ensure_export_dir(job.src, job.subdir)
+        except OSError as exc:
+            # A dead drive must not wedge the queue: skip to the next job.
+            print(f"[Export] cannot create {job.subdir} folder: {exc}")
+            self._status_lbl.setText("Export failed: folder unavailable")
+            self._start_next()
+            return
         self._active = job
-
-        folder   = _ensure_export_dir(job.src, job.subdir)
         basename = os.path.splitext(os.path.basename(job.src))[0]
         job.out  = _unique_export_path(folder, basename, job.suffix)
         self._compress_path = job.src     # source — keeps the in-player bar bound
@@ -1879,10 +1818,11 @@ class _EditPanel(QWidget):
         """ffmpeg worker — background thread, talks back over signals only."""
         ff = _find_ffmpeg()
         ok = False
-        if ff and ff != "NOT_FOUND":
+        proc = None
+        if ff:
             try:
                 proc = subprocess.Popen(
-                    [ff, "-y"] + job.build(job.out),
+                    [ff, "-protocol_whitelist", "file", "-y"] + job.build(job.out),
                     stderr=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     creationflags=_NO_WIN,
@@ -1923,12 +1863,17 @@ class _EditPanel(QWidget):
                                 self._sig_trim_progress.emit(pct)
                 proc.wait()
                 ok = (proc.returncode == 0 and not job.cancelled)
-            except Exception:
-                pass
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"[Export] ffmpeg run failed: {exc}")
             finally:
+                if proc is not None:
+                    if proc.poll() is None:
+                        _terminate_proc(proc)
+                    if proc.stderr:
+                        proc.stderr.close()
                 _winapi.close_handle(job.kill_job_handle)
                 job.kill_job_handle = None
-        if job.cancelled:
+        if not ok:
             # A half-written mp4 would show up in the gallery as a real clip.
             try:
                 if job.out and os.path.exists(job.out):
@@ -1952,8 +1897,8 @@ class _EditPanel(QWidget):
             msg = "Compressed!" if ok else "Compression failed"
         else:
             msg = "Trim saved!" if ok else "Trim failed"
-        # The outward callbacks stay exactly as before — the gallery drops its
-        # progress tile on ok=False, which is also how a cancel is reported.
+        # The gallery drops its progress tile on ok=False, which is also how a
+        # cancel is reported.
         if job.kind == "compress":
             self._apply_progress(100 if ok else 0)
             self._apply_done(msg, ok, job.out)
@@ -2248,7 +2193,7 @@ class _FrameBridge(QObject):
 
 
 class _PosterBridge(QObject):
-    ready = pyqtSignal(str, object)   # path, QPixmap|None
+    ready = pyqtSignal(str, object)   # path, QImage|None
 
 
 def _glyph_icon(name: str, size: int = 16) -> "QIcon":
@@ -2288,19 +2233,57 @@ class _Slot(QWidget):
         self._child.resize(w if w > 0 else self.width(), h if h > 0 else self.height())
 
 
+class _PlayerAppFilter(QObject):
+    """Installed on QApplication only while VideoPlayer is visible.
+
+    Captures Space press/release across every child widget (so focused buttons
+    or sliders don't consume Space and we get key-release for hold-2x), and
+    catches MouseMove over the player and its floating OSD in fullscreen.
+    """
+
+    def __init__(self, owner: "VideoPlayer") -> None:
+        super().__init__(owner)
+        self._owner = owner
+
+    def eventFilter(self, obj, event) -> bool:
+        owner = self._owner
+        if not owner.isVisible():
+            return False
+        etype = event.type()
+        if etype == QEvent.Type.KeyPress:
+            if (event.key() == Qt.Key.Key_Space
+                    and not (event.modifiers() & (
+                        Qt.KeyboardModifier.ControlModifier
+                        | Qt.KeyboardModifier.AltModifier
+                        | Qt.KeyboardModifier.MetaModifier))
+                    and isinstance(obj, QWidget)
+                    and obj.window() is owner):
+                return owner._on_space_press(event)
+        elif etype == QEvent.Type.KeyRelease:
+            if (event.key() == Qt.Key.Key_Space
+                    and owner._space_down
+                    and isinstance(obj, QWidget)
+                    and obj.window() is owner):
+                return owner._on_space_release(event)
+        elif etype == QEvent.Type.MouseMove and owner._fullscreen:
+            if isinstance(obj, QWidget) and obj.window() in (owner, owner._osd):
+                owner._osd_wake()
+        return False
+
+
 class VideoPlayer(QWidget):
     preview_changed = pyqtSignal(str)  # empty path when the preview is closed
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, monitor: int = 0) -> None:
         super().__init__(
             parent,
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowStaysOnTopHint,
         )
+        self._monitor = max(0, int(monitor))
         _solid_bg(self, _BG)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self._toggle_play)
         QShortcut(QKeySequence(Qt.Key.Key_F), self, activated=self._toggle_fullscreen)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._on_escape)
         QShortcut(QKeySequence(Qt.Key.Key_I), self, activated=self._set_in_here)
@@ -2334,7 +2317,6 @@ class VideoPlayer(QWidget):
             _repeat_shortcut(sequence, lambda: self._step_frame(True))
         self._fullscreen   = False
         self._pre_fs_geom  = None    # windowed geometry to restore on exit
-        self._pre_fs_edit  = False   # edit panel was open before going fullscreen
         self._frame_bridge = _FrameBridge()
         self._frame_bridge.done.connect(self._on_frame_saved)
         self._poster_bridge = _PosterBridge()
@@ -2357,13 +2339,12 @@ class VideoPlayer(QWidget):
         self._trim_done_cb         = None
         self._export_start_cb      = None
         self._frame_saved_cb       = None
+        self._before_hide_cb       = None
         self._base_h = 0
         self._scrubbing        = False
         self._was_playing      = False
         self._pending_seek_ms  = -1
         self._last_scrub_seek_ms = -1
-        self._keyboard_seek_ms = -1
-        self._last_keyboard_seek_at = 0.0
         self._keyboard_seek_in_flight = False
         self._keyboard_seek_sent_ms = -1
         self._keyboard_seek_pending_ms = -1
@@ -2382,6 +2363,20 @@ class VideoPlayer(QWidget):
         self._seek_timer.setInterval(_SCRUB_SEEK_INTERVAL_MS)
         self._seek_timer.timeout.connect(self._flush_pending_seek)
         self._playback_rate = 1.0
+        self._space_down = False
+        self._space_boosted = False
+        self._space_saved_rate: "float | None" = None
+        self._space_started_playback = False
+        self._space_hold_timer = QTimer(self)
+        self._space_hold_timer.setSingleShot(True)
+        self._space_hold_timer.setInterval(_SPACE_HOLD_MS)
+        self._space_hold_timer.timeout.connect(self._begin_space_boost)
+        self._app_filter = _PlayerAppFilter(self)
+        self._app_filter_installed = False
+        self._last_fs_cursor_pos = QPoint()
+        self._fs_mouse_poll = QTimer(self)
+        self._fs_mouse_poll.setInterval(_FS_MOUSE_POLL_MS)
+        self._fs_mouse_poll.timeout.connect(self._poll_fs_mouse)
         self._scrub_preview_target_ms = -1
         self._scrub_preview_running_ms = -1
         self._scrub_preview_path = ""
@@ -2390,6 +2385,9 @@ class VideoPlayer(QWidget):
         self._scrub_process.setProcessChannelMode(
             QProcess.ProcessChannelMode.SeparateChannels)
         self._scrub_process.finished.connect(self._on_scrub_preview_finished)
+        # Shared kill-on-close job: no orphaned ffmpeg if OBSPlay dies mid-scrub.
+        self._scrub_process.started.connect(
+            lambda: _winapi.assign_pid_to_shared_job(int(self._scrub_process.processId())))
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -2433,8 +2431,6 @@ class VideoPlayer(QWidget):
         left.addWidget(self._file_lbl)
         hl.addLayout(left, 1)
 
-        self._meta_lbl = QLabel("")          # kept for callers; the meta lives in _file_lbl
-        self._meta_lbl.setVisible(False)
 
         ghost = (
             "QPushButton { min-height: 38px; max-height: 38px; padding: 0 14px; border-radius: 11px;"
@@ -2481,6 +2477,7 @@ class VideoPlayer(QWidget):
             _solid_bg(self._video_widget, QColor(0, 0, 0))
             self._video_widget.setMouseTracking(True)
             self._video_widget.installEventFilter(self)
+            self._track_video_mouse()
             self._video_widget.videoSink().videoFrameChanged.connect(
                 self._on_video_frame_changed)
             self._stack.addWidget(self._video_widget)
@@ -2548,10 +2545,8 @@ class VideoPlayer(QWidget):
         self._speed_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._speed_lbl.setFixedWidth(42)
         self._speed_lbl.setToolTip(
-            "Mouse wheel over the video: playback speed 0.1×–10×")
-        self._speed_lbl.setStyleSheet(
-            "color: #F2F4F5; font-size: 12px; background: rgba(255,255,255,20);"
-            " border-radius: 6px; padding: 3px; font-family: 'Cascadia Mono', Consolas, monospace;")
+            "Mouse wheel: playback speed 0.1×–10× · Hold Space: 2×")
+        self._speed_lbl.setStyleSheet(_SPEED_LBL_NORMAL)
         bl.addWidget(self._speed_lbl)
 
         self._vol_btn = _IBtn("volume", 34)
@@ -2594,7 +2589,6 @@ class VideoPlayer(QWidget):
         self._tl_slot = _Slot(ep, lambda: (0, ep.preferred_height()))
         self._side_slot = _Slot(ep.sidebar, lambda: (_SIDEBAR_W, 0))
         self._side_k = 1.0                 # export panel: always beside the video
-        self._side_anim = None
         self._tl_h = float(ep.preferred_height())
         self._tl_anim = None
         self._side_slot.setVisible(True)
@@ -2611,10 +2605,20 @@ class VideoPlayer(QWidget):
 
     # ── Geometry ──────────────────────────────────────────────────────────────
 
+    def set_monitor(self, monitor: int) -> None:
+        """Open on the same screen as the overlay (quick_menu.monitor)."""
+        self._monitor = max(0, int(monitor))
+
+    def _target_screen(self):
+        screens = QApplication.screens()
+        if self._monitor < len(screens):
+            return screens[self._monitor]
+        return QApplication.primaryScreen()
+
     def _fit_to_screen(self) -> None:
         if self._fullscreen:
             return
-        g = QApplication.primaryScreen().availableGeometry()
+        g = self._target_screen().availableGeometry()
         self._base_w = min(1280, int(g.width()  * 0.72))
         # The video area takes the clip's own shape (a 21:9 recording gets a
         # wide, short box instead of a 16:9 box with black bars), within the
@@ -2633,7 +2637,7 @@ class VideoPlayer(QWidget):
         area keeps its size while panels slide in."""
         if self._fullscreen or self._base_w <= 0:
             return
-        g = QApplication.primaryScreen().availableGeometry()
+        g = self._target_screen().availableGeometry()
         tl = round(self._tl_h) if self._tl_slot.isVisible() else 0
         side = round(_SIDEBAR_W * self._side_k)
         w = min(self._base_w + side, int(g.width() * 0.96))
@@ -2666,15 +2670,6 @@ class VideoPlayer(QWidget):
         self._animate_timeline()
 
     # ── Export panel ─────────────────────────────────────────────────────────
-
-    def export_open(self) -> bool:
-        return self._side_k > 0.5
-
-    # The scissors button of the old two-mode player opened the editor; the
-    # editor is now always on screen.
-    def _toggle_edit(self) -> None:
-        if self._fullscreen:
-            self._exit_fullscreen()
 
     def _on_range_changed(self) -> None:
         self._sync_scrubber_trim()
@@ -2714,9 +2709,8 @@ class VideoPlayer(QWidget):
             return
         screen = self.screen() or QApplication.primaryScreen()
         self._pre_fs_geom = self.geometry()
-        for a in (self._side_anim, self._tl_anim):
-            if a is not None:
-                a.stop()
+        if self._tl_anim is not None:
+            self._tl_anim.stop()
         self._tl_slot.setVisible(False)
         self._side_slot.setVisible(False)
         self._video_box.layout().setContentsMargins(0, 0, 0, 0)
@@ -2730,6 +2724,9 @@ class VideoPlayer(QWidget):
         self.setMinimumSize(0, 0)
         self.setMaximumSize(_QWIDGETSIZE_MAX, _QWIDGETSIZE_MAX)
         self.setGeometry(screen.geometry())
+        self._last_fs_cursor_pos = QCursor.pos()
+        self._track_video_mouse()
+        self._fs_mouse_poll.start()
         self.raise_()
         self.activateWindow()
         QTimer.singleShot(0, lambda: self._set_satellites(True))
@@ -2738,6 +2735,7 @@ class VideoPlayer(QWidget):
         if not self._fullscreen:
             return
         self._fullscreen = False
+        self._fs_mouse_poll.stop()
         self._fs_btn.set_kind("expand")
         self._hdr.setVisible(True)
         self._scrubber.setVisible(False)
@@ -2747,18 +2745,19 @@ class VideoPlayer(QWidget):
         self._layout_window()
         self._sync_scrubber_trim()
         self._osd_timer.stop()
-        self._stack.unsetCursor()
+        self._set_video_cursor_hidden(False)
         self.raise_()
         self.activateWindow()
         QTimer.singleShot(0, lambda: self._set_satellites(True))
 
     def _on_escape(self) -> None:
-        """Esc steps back one level: fullscreen, then the selection.  It never
-        closes the player — that would throw away a trim in progress."""
+        """Esc steps back one level: fullscreen -> trim selection -> close player."""
         if self._fullscreen:
             self._exit_fullscreen()
         elif not self._edit_panel._range_scrubber.is_full():
             self._edit_panel.reset_trim()
+        else:
+            self.close_player(force=True)
 
     def route_audio(self, audio_index: "int | None", mix_path: str = "") -> None:
         """
@@ -2845,9 +2844,8 @@ class VideoPlayer(QWidget):
     # ── Load & show ───────────────────────────────────────────────────────────
 
     def load(self, video: dict) -> None:
+        self._cancel_space_hold()
         self._video_info = video
-        self._keyboard_seek_ms = -1
-        self._last_keyboard_seek_at = 0.0
         self._keyboard_seek_in_flight = False
         self._keyboard_seek_sent_ms = -1
         self._keyboard_seek_pending_ms = -1
@@ -2871,7 +2869,6 @@ class VideoPlayer(QWidget):
         self._meta_text = "  ·  ".join(self._meta_parts)
         self._title_lbl.setText(os.path.splitext(fname)[0] or game)
         self._file_lbl.setText(self._meta_text)
-        self._meta_lbl.setText(size)
 
         # Gallery thumbnails are 360 px now, so they only serve as an instant
         # stand-in; the sharp poster is fetched off-thread and swapped in.
@@ -2900,6 +2897,16 @@ class VideoPlayer(QWidget):
         if self._edit_panel.is_compressing():
             self._edit_panel.on_video_changed(path)
 
+        # Let go of the previous clip first, also when this one is missing:
+        # a still-open source or preview mix keeps the file locked (WinError 32).
+        if self._player is not None:
+            if self._follower is not None:
+                self._follower.detach()   # before load_tracks deletes the old clip's mixes
+            self._route_seq += 1      # drop routes still waiting on the old clip
+            self._route_pending = False
+            self._player.stop()
+            self._player.setSource(QUrl())    # force unload -> durationChanged fires on reload
+
         if not path or not os.path.exists(path):
             self._title_lbl.setText("File not found")
             self._file_lbl.setText("Gallery is updating, try again")
@@ -2909,8 +2916,8 @@ class VideoPlayer(QWidget):
 
         if _HAS_MM:
             if self._player is None:
-                self._player = QMediaPlayer()
-                self._audio  = QAudioOutput()
+                self._player = QMediaPlayer(self)
+                self._audio  = QAudioOutput(self)
                 self._player.setAudioOutput(self._audio)
                 self._player.setVideoOutput(self._video_widget)
                 self._player.positionChanged.connect(self._on_position)
@@ -2919,11 +2926,6 @@ class VideoPlayer(QWidget):
                 self._player.mediaStatusChanged.connect(self._on_media_status)
                 self._player.errorOccurred.connect(self._on_media_error)
                 self._follower = _mix.AudioFollower(self._player, self)
-            self._follower.detach()   # before load_tracks deletes the old clip's mixes
-            self._route_seq += 1      # drop routes still waiting on the old clip
-            self._route_pending = False
-            self._player.stop()
-            self._player.setSource(QUrl())                    # force unload → guarantees durationChanged on reload
             self._player.setSource(QUrl.fromLocalFile(path))
             self._apply_output()
             self._player.setPlaybackRate(self._playback_rate)
@@ -3040,19 +3042,62 @@ class VideoPlayer(QWidget):
         p.end()
         return shot
 
+    def _track_video_mouse(self) -> None:
+        """Ensure QVideoWidget and its internal child surface(s) emit MouseMove
+        even with no mouse button held, so fullscreen controls wake on hover."""
+        vw = getattr(self, "_video_widget", None)
+        if vw is None:
+            return
+        vw.setMouseTracking(True)
+        for child in vw.findChildren(QWidget):
+            child.setMouseTracking(True)
+
+    def _set_video_cursor_hidden(self, hidden: bool) -> None:
+        vw = getattr(self, "_video_widget", None)
+        if hidden:
+            self._stack.setCursor(Qt.CursorShape.BlankCursor)
+            self._poster.setCursor(Qt.CursorShape.BlankCursor)
+            if vw is not None:
+                vw.setCursor(Qt.CursorShape.BlankCursor)
+                for child in vw.findChildren(QWidget):
+                    child.setCursor(Qt.CursorShape.BlankCursor)
+        else:
+            self._stack.unsetCursor()
+            self._poster.setCursor(Qt.CursorShape.PointingHandCursor)
+            if vw is not None:
+                vw.unsetCursor()
+                for child in vw.findChildren(QWidget):
+                    child.unsetCursor()
+
+    def _poll_fs_mouse(self) -> None:
+        """Fallback for native video surfaces that swallow WM_MOUSEMOVE."""
+        if not (self._fullscreen and self.isVisible()):
+            self._fs_mouse_poll.stop()
+            return
+        pos = QCursor.pos()
+        if pos != self._last_fs_cursor_pos:
+            self._last_fs_cursor_pos = pos
+            if self.geometry().contains(pos):
+                self._osd_wake()
+
     def _osd_idle(self) -> None:
         """Fullscreen: controls and cursor step aside after 2 s of stillness."""
-        if self._fullscreen and not self._osd.underMouse():
-            self._osd.hide()
-            self._stack.setCursor(Qt.CursorShape.BlankCursor)
+        if not self._fullscreen:
+            return
+        if self._osd.underMouse() or self._scrubbing:
+            self._osd_timer.start()
+            return
+        self._osd.hide()
+        self._set_video_cursor_hidden(True)
 
     def _osd_wake(self) -> None:
         if self._fullscreen and self._satellites_on:
+            self._last_fs_cursor_pos = QCursor.pos()
             if not self._osd.isVisible():
                 self._place_satellites()
                 self._osd.show()
                 self._osd.raise_()
-            self._stack.unsetCursor()
+            self._set_video_cursor_hidden(False)
             self._osd_timer.start()
 
     def moveEvent(self, e) -> None:
@@ -3062,7 +3107,13 @@ class VideoPlayer(QWidget):
 
     def hideEvent(self, e) -> None:
         super().hideEvent(e)
+        self._cancel_space_hold()
+        self._install_app_filter(False)
+        if hasattr(self, "_fs_mouse_poll"):
+            self._fs_mouse_poll.stop()
         if hasattr(self, "_osd"):
+            self._osd_timer.stop()
+            self._set_video_cursor_hidden(False)
             self._set_satellites(False)
             self._edit_panel._card.hide()
 
@@ -3106,6 +3157,11 @@ class VideoPlayer(QWidget):
     def set_trim_callback(self, on_progress, on_done) -> None:
         self._trim_progress_cb = on_progress
         self._trim_done_cb     = on_done
+
+    def set_before_hide_callback(self, on_before_hide) -> None:
+        """Called just before a visible player hides so the parent overlay can
+        reclaim foreground focus while this process still owns it."""
+        self._before_hide_cb = on_before_hide
 
     def enqueue_compress(self, path: str, duration_s: float = 0.0,
                          preset: str = "balanced") -> bool:
@@ -3151,17 +3207,23 @@ class VideoPlayer(QWidget):
         True when they close, so overlay and player always go together."""
         if not force and self._edit_panel and self._edit_panel.is_busy():
             return
+        was_visible = self.isVisible()
+        zoom_args = None
         # Shrink back into the tile the clip came from, if it is still there.
-        if self.isVisible() and not self._fullscreen:
+        if was_visible and not self._fullscreen:
             path = self._video_info.get("path", "")
             target = _zoom.origin_rect(path, fresh_only=False)
             if target is not None:
-                _zoom.run(self._ghost_pixmap(self._video_info), self.geometry(),
-                          target, _zoom.CLOSE_MS, 0, 12, fade_out=True,
-                          inner_from=self._video_area_global(), inner_to=target,
-                          fit_from=1.0, fit_to=0.0, chrome=self._snapshot(), chrome_in=False)
+                zoom_args = (
+                    self._ghost_pixmap(self._video_info),
+                    self.geometry(),
+                    target,
+                    self._video_area_global(),
+                    self._snapshot(),
+                )
         # Leave fullscreen first so the next clip opens windowed again.
         self._exit_fullscreen()
+        self._cancel_space_hold()
         self._scrubbing = False
         self._seek_timer.stop()
         if self._scrub_process.state() != QProcess.ProcessState.NotRunning:
@@ -3185,17 +3247,35 @@ class VideoPlayer(QWidget):
         self._keyboard_seek_flush_timer.stop()
         self._keyboard_seek_watchdog.stop()
         self._pos_timer.stop()
+        if was_visible and self._before_hide_cb:
+            self._before_hide_cb()
+        if zoom_args is not None:
+            px, geom, target, inner_from, chrome = zoom_args
+            _zoom.run(px, geom, target, _zoom.CLOSE_MS, 0, 12, fade_out=True,
+                      inner_from=inner_from, inner_to=target,
+                      fit_from=1.0, fit_to=0.0, chrome=chrome, chrome_in=False)
         self.hide()
+        self._release_frames()
         self.preview_changed.emit("")
+
+    def _release_frames(self) -> None:
+        """Drop decoded frames of the closed clip (~40 MB: scrub previews,
+        poster, filmstrip).  load() fetches them again, mostly from disk."""
+        self._scrub_preview_cache.clear()
+        self._poster.set_pixmap(None, fade=False)
+        rs = self._edit_panel._range_scrubber
+        rs._poster = None
+        rs.set_frames([])
+        self._edit_panel._card._px = None
 
     def _sync_scrubber_trim(self) -> None:
         """Mirror the trim selection onto the main scrubber.
 
-        Called whenever the selection or the active edit tab changes: outside
-        the Trim tab the whole clip is live again, so the restriction lifts.
+        Called whenever the selection changes or the panel is shown or hidden:
+        with the panel away (fullscreen) the whole clip is live again.
         """
         panel = self._edit_panel
-        if panel.isVisible() and panel.is_trim_active():
+        if panel.isVisible():
             out = panel.get_trim_out()
             if out > 0:
                 self._scrubber.set_trim(panel.get_trim_in(), out)
@@ -3203,9 +3283,9 @@ class VideoPlayer(QWidget):
         self._scrubber.clear_trim()
 
     def _playback_bounds(self) -> tuple[int, int]:
-        """Range the playhead may occupy: the trim selection while the Trim tab
-        is up, the whole clip otherwise."""
-        if self._edit_panel.isVisible() and self._edit_panel.is_trim_active():
+        """Range the playhead may occupy: the selection while the edit panel
+        is shown, the whole clip otherwise."""
+        if self._edit_panel.isVisible():
             out = self._edit_panel.get_trim_out()
             if out > 0:
                 return self._edit_panel.get_trim_in(), out
@@ -3259,11 +3339,9 @@ class VideoPlayer(QWidget):
                         if self._keyboard_seek_pending_ms >= 0
                         else self._keyboard_seek_sent_ms)
             self._keyboard_seek_pending_ms = self._clamp_seek_ms(base + delta_ms)
-            self._keyboard_seek_ms = self._keyboard_seek_pending_ms
             return
 
         target = self._clamp_seek_ms(self._player.position() + delta_ms)
-        self._keyboard_seek_ms = target
         self._start_keyboard_seek(target)
 
     def _start_keyboard_seek(self, ms: int) -> None:
@@ -3315,6 +3393,19 @@ class VideoPlayer(QWidget):
         self._step_seconds((1.0 / 60.0) * (1 if forward else -1),
                            show_overlay=False)
 
+    def _start_playback(self) -> None:
+        if self._player is None:
+            return
+        # Position can only sit outside the range right after the panel comes
+        # back from fullscreen; every other path clamps, so this never yanks
+        # the playhead out from under the user mid-session.
+        lo, hi = self._playback_bounds()
+        pos = self._player.position()
+        if hi > lo and not (lo <= pos < hi):
+            self._player.setPosition(lo)
+        self._player.play()
+        self._pos_timer.start()
+
     def _toggle_play(self) -> None:
         if not _HAS_MM:
             os.startfile(self._video_info.get("path", ""))
@@ -3324,15 +3415,73 @@ class VideoPlayer(QWidget):
         if self._player.isPlaying():
             self._player.pause()
         else:
-            # Position can only sit outside the range right after the Trim tab
-            # opens; every other path clamps, so this never yanks the playhead
-            # out from under the user mid-session.
-            lo, hi = self._playback_bounds()
-            pos = self._player.position()
-            if hi > lo and not (lo <= pos < hi):
-                self._player.setPosition(lo)
-            self._player.play()
-            self._pos_timer.start()
+            self._start_playback()
+
+    def _on_space_press(self, event) -> bool:
+        if event.isAutoRepeat():
+            return True
+        if not self._space_down:
+            self._space_down = True
+            self._space_boosted = False
+            self._space_hold_timer.start()
+        return True
+
+    def _on_space_release(self, event) -> bool:
+        if event.isAutoRepeat():
+            return True
+        if not self._space_down:
+            return False
+        self._space_hold_timer.stop()
+        was_boosted = self._space_boosted
+        self._space_down = False
+        if was_boosted:
+            self._end_space_boost(show_overlay=True)
+        else:
+            self._toggle_play()
+        return True
+
+    def _begin_space_boost(self) -> None:
+        if not self._space_down or not self.isVisible():
+            return
+        if not _HAS_MM or self._player is None:
+            return
+        self._space_boosted = True
+        self._space_saved_rate = self._playback_rate
+        self._space_started_playback = False
+        if not self._player.isPlaying():
+            self._space_started_playback = True
+            self._start_playback()
+        self._player.setPlaybackRate(_SPACE_HOLD_RATE)
+        self._speed_lbl.setText(f"{_SPACE_HOLD_RATE:g}×")
+        self._speed_lbl.setStyleSheet(_SPEED_LBL_BOOST)
+        self._show_center_overlay(f"{_SPACE_HOLD_RATE:g}×")
+
+    def _end_space_boost(self, show_overlay: bool = False) -> None:
+        if not self._space_boosted:
+            return
+        self._space_boosted = False
+        rate = (self._space_saved_rate
+                if self._space_saved_rate is not None
+                else self._playback_rate)
+        self._space_saved_rate = None
+        started = self._space_started_playback
+        self._space_started_playback = False
+        self._playback_rate = rate
+        if self._player is not None:
+            self._player.setPlaybackRate(rate)
+            if started and self._player.isPlaying():
+                self._player.pause()
+        self._speed_lbl.setText(f"{rate:g}×")
+        self._speed_lbl.setStyleSheet(_SPEED_LBL_NORMAL)
+        if show_overlay:
+            self._show_center_overlay(f"{rate:g}×")
+
+    def _cancel_space_hold(self) -> None:
+        if hasattr(self, "_space_hold_timer"):
+            self._space_hold_timer.stop()
+        self._space_down = False
+        if getattr(self, "_space_boosted", False):
+            self._end_space_boost(show_overlay=False)
 
     def _toggle_mute(self) -> None:
         if self._audio:
@@ -3362,8 +3511,7 @@ class VideoPlayer(QWidget):
         self._update_time(ms)
         if self._edit_panel.isVisible():
             self._edit_panel.set_position(ms)
-            self._edit_panel.set_lane_position(ms)
-            if self._edit_panel.is_trim_active() and self._player and self._player.isPlaying():
+            if self._player and self._player.isPlaying():
                 trim_out = self._edit_panel.get_trim_out()
                 if trim_out > 0 and ms >= trim_out:
                     # Stop on the out point instead of looping: the end of the
@@ -3378,6 +3526,7 @@ class VideoPlayer(QWidget):
         self._edit_panel.set_duration(ms)
 
     def _on_seek_start(self) -> None:
+        self._cancel_space_hold()
         self._scrubbing = True
         self._pending_seek_ms = -1
         self._last_scrub_seek_ms = -1
@@ -3420,7 +3569,6 @@ class VideoPlayer(QWidget):
             self._update_time(ms)
             if self._edit_panel.isVisible():
                 self._edit_panel.set_position(ms)
-                self._edit_panel.set_lane_position(ms)
         elif self._player:
             self._player.setPosition(ms)
 
@@ -3464,7 +3612,9 @@ class VideoPlayer(QWidget):
             # A scrub preview favours latency over frame-perfect accuracy.  By
             # decoding keyframes only, huge OBS recordings respond much faster;
             # the real player performs the exact seek when the mouse is released.
-            "-skip_frame", "nokey", "-ss", f"{ms / 1000.0:.3f}", "-i", path,
+            "-protocol_whitelist", "file",
+            "-skip_frame", "nokey", "-ss", f"{ms / 1000.0:.3f}",
+            "-i", os.path.abspath(path),
             "-map", "0:v:0", "-an", "-sn", "-frames:v", "1",
             "-vf", "scale=960:-2", "-q:v", "5",
             "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
@@ -3500,6 +3650,11 @@ class VideoPlayer(QWidget):
         self._apply_output()
 
     def _change_playback_rate(self, direction: int) -> None:
+        if self._space_boosted:
+            self._space_boosted = False
+            self._space_saved_rate = None
+            self._space_started_playback = False
+            self._speed_lbl.setStyleSheet(_SPEED_LBL_NORMAL)
         current_i = min(
             range(len(_PLAYBACK_RATES)),
             key=lambda i: abs(_PLAYBACK_RATES[i] - self._playback_rate),
@@ -3558,27 +3713,37 @@ class VideoPlayer(QWidget):
         pos_ms = self._player.position() if self._player else 0
         pos_s  = max(0.0, pos_ms / 1000.0)
 
-        folder   = _ensure_export_dir(path, "screenshots")
         basename = os.path.splitext(os.path.basename(path))[0]
         stamp    = f"frame_{int(pos_s) // 60:02d}{int(pos_s) % 60:02d}"
-        out      = _unique_export_path(folder, basename, stamp)
-        out      = os.path.splitext(out)[0] + ".png"
+        try:
+            folder = _ensure_export_dir(path, "screenshots")
+        except OSError as exc:
+            print(f"[Player] screenshots folder unavailable: {exc}")
+            self._on_frame_saved("", False)
+            return
+        out = _unique_export_path(folder, basename, stamp, ext=".png")
 
         self._file_lbl.setText("Saving frame…")
 
         def _work() -> None:
             ff = _find_ffmpeg()
             ok = False
-            if ff and ff != "NOT_FOUND":
+            if ff:
                 try:
-                    r = subprocess.run(
-                        [ff, "-y", "-ss", f"{pos_s:.3f}", "-i", path,
-                         "-frames:v", "1", out],
-                        capture_output=True, timeout=60, creationflags=_NO_WIN,
+                    r = _thumbnailer.run_tool(
+                        [ff, "-protocol_whitelist", "file", "-y",
+                         "-ss", f"{pos_s:.3f}", "-i", os.path.abspath(path),
+                         "-frames:v", "1", "-update", "1", out],
+                        timeout=60,
                     )
                     ok = r.returncode == 0 and os.path.exists(out)
-                except Exception:
-                    ok = False
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"[Player] frame export failed: {exc}")
+            if not ok:
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
             self._frame_bridge.done.emit(out, ok)
 
         threading.Thread(target=_work, daemon=True, name="FrameExport").start()
@@ -3590,9 +3755,12 @@ class VideoPlayer(QWidget):
         if ok and self._frame_saved_cb:
             self._frame_saved_cb(out_path)
 
-    def _on_poster_ready(self, path: str, px) -> None:
+    def _on_poster_ready(self, path: str, image) -> None:
         # The user may have moved on to another clip while ffmpeg worked.
-        if px is not None and path == self._poster_path:
+        if path != self._poster_path:
+            return
+        px = _thumbnailer.to_pixmap(image)
+        if px is not None:
             self._poster.set_pixmap(px)
 
     def _restore_file_label(self) -> None:
@@ -3603,21 +3771,40 @@ class VideoPlayer(QWidget):
         path = self._video_info.get("path", "")
         if not path or not os.path.exists(path):
             return
-        norm = os.path.normpath(path)
-        subprocess.Popen(f'explorer /select,"{norm}"', shell=True)
+        _fileops.show_in_folder(path)
+
+    def _install_app_filter(self, on: bool) -> None:
+        app = QApplication.instance()
+        if app is None:
+            return
+        if on and not self._app_filter_installed:
+            app.installEventFilter(self._app_filter)
+            self._app_filter_installed = True
+        elif not on and self._app_filter_installed:
+            app.removeEventFilter(self._app_filter)
+            self._app_filter_installed = False
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._install_app_filter(True)
         if self._fullscreen:
             return
         if self._base_h > 0:
             self._layout_window()
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.Type.WindowDeactivate:
+            self._cancel_space_hold()
+        super().changeEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self._stack and event.type() in (QEvent.Type.Resize, QEvent.Type.Move):
             self._position_speed_overlay()
             if getattr(self, "_satellites_on", False):
                 self._place_satellites()
+        if (obj is getattr(self, "_video_widget", None)
+                and event.type() == QEvent.Type.ChildAdded):
+            QTimer.singleShot(0, self._track_video_mouse)
         if (event.type() == QEvent.Type.MouseMove
                 and obj in (getattr(self, "_video_widget", None), self._poster)):
             self._osd_wake()

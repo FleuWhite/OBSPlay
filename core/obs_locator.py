@@ -34,6 +34,56 @@ _cached_install: str | None = None
 _cache_valid = False
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_INVALID_HANDLE_VALUE = ctypes.wintypes.HANDLE(-1).value
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.OpenProcess.argtypes = [
+    ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD,
+]
+_kernel32.OpenProcess.restype = ctypes.wintypes.HANDLE
+_kernel32.QueryFullProcessImageNameW.argtypes = [
+    ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD, ctypes.wintypes.LPWSTR,
+    ctypes.POINTER(ctypes.wintypes.DWORD),
+]
+_kernel32.QueryFullProcessImageNameW.restype = ctypes.wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+_kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
+_kernel32.GetLogicalDrives.argtypes = []
+_kernel32.GetLogicalDrives.restype = ctypes.wintypes.DWORD
+_kernel32.GetDriveTypeW.argtypes = [ctypes.wintypes.LPCWSTR]
+_kernel32.GetDriveTypeW.restype = ctypes.wintypes.UINT
+_kernel32.CreateToolhelp32Snapshot.argtypes = [
+    ctypes.wintypes.DWORD, ctypes.wintypes.DWORD,
+]
+_kernel32.CreateToolhelp32Snapshot.restype = ctypes.wintypes.HANDLE
+_kernel32.GetCurrentProcessId.argtypes = []
+_kernel32.GetCurrentProcessId.restype = ctypes.wintypes.DWORD
+_kernel32.ProcessIdToSessionId.argtypes = [
+    ctypes.wintypes.DWORD, ctypes.POINTER(ctypes.wintypes.DWORD),
+]
+_kernel32.ProcessIdToSessionId.restype = ctypes.wintypes.BOOL
+
+_version_dll = ctypes.WinDLL("version.dll", winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+_version_dll.GetFileVersionInfoSizeW.argtypes = [
+    ctypes.wintypes.LPCWSTR, ctypes.POINTER(ctypes.wintypes.DWORD),
+]
+_version_dll.GetFileVersionInfoSizeW.restype = ctypes.wintypes.DWORD
+_version_dll.GetFileVersionInfoW.argtypes = [
+    ctypes.wintypes.LPCWSTR, ctypes.wintypes.DWORD,
+    ctypes.wintypes.DWORD, ctypes.c_void_p,
+]
+_version_dll.GetFileVersionInfoW.restype = ctypes.wintypes.BOOL
+_version_dll.VerQueryValueW.argtypes = [
+    ctypes.c_void_p, ctypes.wintypes.LPCWSTR,
+    ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint),
+]
+_version_dll.VerQueryValueW.restype = ctypes.wintypes.BOOL
+
+
+def _install_root_from_exe(exe_path: str) -> str:
+    """``<root>\\bin\\64bit\\obs64.exe`` -> ``<root>``."""
+    return os.path.dirname(os.path.dirname(os.path.dirname(exe_path)))
 
 # (root, subkey) for the key whose *default* value is the install directory.
 _INSTALL_KEYS = (
@@ -116,11 +166,7 @@ def _dir_from_icon(value: str) -> str | None:
     if not path:
         return None
     if path.lower().endswith(".exe"):
-        # bin/64bit/obs64.exe -> up three levels
-        directory = os.path.dirname(path)
-        for _ in range(2):
-            directory = os.path.dirname(directory)
-        return directory
+        return _install_root_from_exe(path)
     return path
 
 
@@ -138,18 +184,17 @@ def _dir_from_uninstaller(value: str) -> str | None:
 
 def image_path_for_pid(pid: int) -> str | None:
     """Full path to a running process's executable."""
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
     if not handle:
         return None
     try:
         buf = ctypes.create_unicode_buffer(1024)
         size = ctypes.wintypes.DWORD(1024)
-        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+        if not _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
             return None
         return buf.value or None
     finally:
-        kernel32.CloseHandle(handle)
+        _kernel32.CloseHandle(handle)
 
 
 def _dir_from_running_obs() -> str | None:
@@ -158,9 +203,7 @@ def _dir_from_running_obs() -> str | None:
         exe = image_path_for_pid(pid)
         if not exe:
             continue
-        directory = os.path.dirname(exe)
-        for _ in range(2):                     # bin/64bit -> install root
-            directory = os.path.dirname(directory)
+        directory = _install_root_from_exe(exe)
         if directory:
             return directory
     return None
@@ -178,9 +221,11 @@ def _is_install_dir(path: str | None) -> bool:
     """
     if not path:
         return False
+    exe64 = os.path.join(path, "bin", "64bit", "obs64.exe")
+    exe32 = os.path.join(path, "bin", "32bit", "obs32.exe")
     return (
-        os.path.isfile(os.path.join(path, "bin", "64bit", "obs64.exe"))
-        or os.path.isfile(os.path.join(path, "bin", "32bit", "obs32.exe"))
+        (os.path.isfile(exe64) and not os.path.islink(exe64))
+        or (os.path.isfile(exe32) and not os.path.islink(exe32))
     )
 
 
@@ -188,10 +233,7 @@ def _normalize(path: str) -> str:
     """Accept either the install directory or obs64.exe within it."""
     path = os.path.normpath(path.strip().strip('"'))
     if os.path.isfile(path) and path.lower().endswith(".exe"):
-        directory = os.path.dirname(path)
-        for _ in range(2):
-            directory = os.path.dirname(directory)
-        return directory
+        return _install_root_from_exe(path)
     return path
 
 
@@ -260,14 +302,13 @@ def _candidates():
 
 def _fixed_drives() -> list[str]:
     DRIVE_FIXED = 3
-    kernel32 = ctypes.windll.kernel32
-    mask = kernel32.GetLogicalDrives()
+    mask = _kernel32.GetLogicalDrives()
     drives = []
     for index, letter in enumerate(string.ascii_uppercase):
         if not mask & (1 << index):
             continue
         root = f"{letter}:\\"
-        if kernel32.GetDriveTypeW(root) == DRIVE_FIXED:
+        if _kernel32.GetDriveTypeW(root) == DRIVE_FIXED:
             drives.append(root)
     return drives
 
@@ -399,23 +440,22 @@ def obs_version() -> tuple[int, int, int] | None:
     if not exe or not os.path.isfile(exe):
         return None
 
-    version_dll = ctypes.windll.version
-    size = version_dll.GetFileVersionInfoSizeW(exe, None)
+    size = _version_dll.GetFileVersionInfoSizeW(exe, None)
     if not size:
         return None
 
     buf = ctypes.create_string_buffer(size)
-    if not version_dll.GetFileVersionInfoW(exe, 0, size, buf):
+    if not _version_dll.GetFileVersionInfoW(exe, 0, size, buf):
         return None
 
-    info = ctypes.POINTER(_VS_FIXEDFILEINFO)()
+    info_ptr = ctypes.c_void_p()
     length = ctypes.c_uint()
-    if not version_dll.VerQueryValueW(buf, "\\", ctypes.byref(info), ctypes.byref(length)):
+    if not _version_dll.VerQueryValueW(buf, "\\", ctypes.byref(info_ptr), ctypes.byref(length)):
         return None
-    if not length.value:
+    if not info_ptr.value or length.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
         return None
 
-    fixed = info.contents
+    fixed = ctypes.cast(info_ptr, ctypes.POINTER(_VS_FIXEDFILEINFO)).contents
     return (
         fixed.dwFileVersionMS >> 16,
         fixed.dwFileVersionMS & 0xFFFF,
@@ -446,28 +486,47 @@ class _PROCESSENTRY32(ctypes.Structure):
     ]
 
 
+_kernel32.Process32First.argtypes = [
+    ctypes.wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32),
+]
+_kernel32.Process32First.restype = ctypes.wintypes.BOOL
+_kernel32.Process32Next.argtypes = [
+    ctypes.wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32),
+]
+_kernel32.Process32Next.restype = ctypes.wintypes.BOOL
+
+
+def _session_id(pid: int) -> int | None:
+    sid = ctypes.wintypes.DWORD()
+    if _kernel32.ProcessIdToSessionId(int(pid), ctypes.byref(sid)):
+        return int(sid.value)
+    return None
+
+
 def find_pids(exe_name: str) -> list[int]:
-    """PIDs of every running process with this executable name (case-insensitive)."""
-    kernel32 = ctypes.windll.kernel32
-    snapshot = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
-    if snapshot == -1:
+    """PIDs of running processes in this Windows session matching ``exe_name``."""
+    snapshot = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == _INVALID_HANDLE_VALUE:
         return []
 
+    my_session = _session_id(_kernel32.GetCurrentProcessId())
     pids: list[int] = []
     entry = _PROCESSENTRY32()
     entry.dwSize = ctypes.sizeof(_PROCESSENTRY32)
     target = exe_name.lower()
     try:
-        if not kernel32.Process32First(snapshot, ctypes.byref(entry)):
+        if not _kernel32.Process32First(snapshot, ctypes.byref(entry)):
             return []
         while True:
             name = entry.szExeFile.decode("latin-1", errors="replace").lower()
             if name == target:
-                pids.append(entry.th32ProcessID)
-            if not kernel32.Process32Next(snapshot, ctypes.byref(entry)):
+                pid = int(entry.th32ProcessID)
+                if my_session is None or _session_id(pid) == my_session:
+                    pids.append(pid)
+            if not _kernel32.Process32Next(snapshot, ctypes.byref(entry)):
                 break
     finally:
-        kernel32.CloseHandle(snapshot)
+        _kernel32.CloseHandle(snapshot)
     return pids
 
 

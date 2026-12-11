@@ -10,18 +10,15 @@ a clip is saved the player may well have alt-tabbed to a browser.
 """
 from __future__ import annotations
 
-import errno
 import os
-import shutil
 import threading
-import time
 import unicodedata
 
 from PyQt6.QtCore import QTimer
 
 from core.config import Config
 from core.event_bus import EventBus
-from core.fileops import free_path
+from core.fileops import move_file
 from core.winapi import get_foreground_app
 
 # Executables that are never the game being recorded.
@@ -64,6 +61,14 @@ _POLL_MS = 2000
 _SETTLE_DELAY = 1.5                            # let OBS finish closing the file
 _RETRY_DELAYS = (1.0, 2.0, 2.0, 3.0, 3.0, 3.0)  # WinError 32 backoff
 _UNKNOWN = "Unknown Game"
+_MAX_NAME = 80
+_VIDEO_EXTS = frozenset((".mp4", ".mkv", ".mov", ".flv", ".ts", ".m4v"))
+# Device names Windows refuses as a folder name, with or without an extension.
+_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 
 
 def sanitize(name: str) -> str:
@@ -74,11 +79,10 @@ def sanitize(name: str) -> str:
     for ch in r'\/:*?"<>|':
         name = name.replace(ch, "")
     name = " ".join(name.split()).strip(" .")
+    name = name[:_MAX_NAME].rstrip(" .")
+    if name.split(".")[0].upper() in _RESERVED:
+        name = f"{name}_"
     return name or _UNKNOWN
-
-
-# Shared with the gallery's "Move to…": never overwrite an existing clip.
-_free_path = free_path
 
 
 def game_from_app(app: dict) -> str | None:
@@ -104,6 +108,8 @@ class SmartFoldersModule:
 
         self._last_game = ""      # newest non-system foreground app
         self._locked_game: str | None = None   # game at the moment recording began
+        self._pending: set[threading.Timer] = set()
+        self._pending_lock = threading.Lock()
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -115,6 +121,7 @@ class SmartFoldersModule:
             "obs.recording_started": self._on_recording_started,
             "obs.recording_stopped": self._on_recording_stopped,
             "obs.replay_buffer_saved": self._on_replay_saved,
+            "obs.disconnected": self._on_disconnected,
         }
         for event, handler in handlers.items():
             self._bus.subscribe(event, handler)
@@ -132,6 +139,12 @@ class SmartFoldersModule:
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
+        # Moves not started yet are dropped; the clip simply stays where OBS
+        # wrote it.  A move already running finishes on its daemon thread.
+        with self._pending_lock:
+            for t in self._pending:
+                t.cancel()
+            self._pending.clear()
 
     # ------------------------------------------------------------------ config
 
@@ -154,12 +167,12 @@ class SmartFoldersModule:
             self._last_game = name
 
     def _current_game(self) -> str:
-        if self._last_game:
-            return self._last_game
+        # Ask Windows first: the poll runs every 2 s, so right after an
+        # alt-tab into a new game _last_game still names the previous one.
+        # It stays the fallback while the overlay or a system window is in front.
         app = get_foreground_app()
-        if not app:
-            return _UNKNOWN
-        return game_from_app(app) or _UNKNOWN
+        name = game_from_app(app) if app else None
+        return name or self._last_game or _UNKNOWN
 
     # ------------------------------------------------------------------ event handlers
 
@@ -175,6 +188,10 @@ class SmartFoldersModule:
         if path:
             self._schedule_move(path, game or self._current_game())
 
+    def _on_disconnected(self, **_) -> None:
+        # OBS exited or crashed mid-recording: no recording_stopped will come.
+        self._locked_game = None
+
     def _on_replay_saved(self, path: str = "", **_) -> None:
         if not self._enabled() or not self._organize_replays():
             return
@@ -184,12 +201,42 @@ class SmartFoldersModule:
     # ------------------------------------------------------------------ moving
 
     def _schedule_move(self, path: str, game: str) -> None:
-        threading.Timer(_SETTLE_DELAY, lambda: self._move(path, game)).start()
+        def _run() -> None:
+            with self._pending_lock:
+                self._pending.discard(timer)
+            self._move(path, game)
+
+        timer = threading.Timer(_SETTLE_DELAY, _run)
+        # Daemon: a clip saved right before Quit must not keep the process
+        # (and its single-instance mutex) alive through the retry back-off.
+        timer.daemon = True
+        with self._pending_lock:
+            self._pending.add(timer)
+        timer.start()
+
+    def _inside_recordings(self, path: str) -> bool:
+        root = ((self._config.get("gallery") or {}).get("recordings_path") or "").strip()
+        if not root:
+            return True                 # not synced from OBS yet: nothing to compare
+        try:
+            real_root = os.path.normcase(os.path.realpath(root))
+            real_path = os.path.normcase(os.path.realpath(path))
+            return os.path.commonpath([real_root, real_path]) == real_root
+        except ValueError:              # different drives
+            return False
 
     def _move(self, path: str, game: str) -> None:
         """Move the finished file into its game folder, retrying while OBS holds it."""
-        if not path or not os.path.isfile(path):
+        if not path or os.path.islink(path) or not os.path.isfile(path):
             print(f"[SmartFolders] file not found: {path}")
+            return
+        if os.path.splitext(path)[1].lower() not in _VIDEO_EXTS:
+            print(f"[SmartFolders] not a recording, left in place: {path}")
+            return
+        if not self._inside_recordings(path):
+            # The path comes over the websocket; never move files OBS did
+            # not write into the recordings folder.
+            print(f"[SmartFolders] outside the recordings folder, left in place: {path}")
             return
 
         game = sanitize(game)
@@ -199,65 +246,15 @@ class SmartFoldersModule:
         except OSError as exc:
             print(f"[SmartFolders] cannot create {dest_dir}: {exc}")
             return
-        dest = _free_path(os.path.join(dest_dir, os.path.basename(path)))
 
-        for attempt, delay in enumerate((0.0,) + _RETRY_DELAYS):
-            if delay:
-                time.sleep(delay)
-            try:
-                # os.replace, not shutil.move: shutil falls back to copy2 the
-                # moment os.rename raises, and on Windows a recording OBS has
-                # not finished closing raises WinError 32 — so the fallback
-                # copies gigabytes and then fails to unlink the locked source,
-                # leaving the clip in both places.  A rename either works or
-                # costs nothing, which is exactly what a retry loop wants.
-                os.replace(path, dest)
-            except OSError as exc:
-                if getattr(exc, "winerror", None) == 32 and attempt < len(_RETRY_DELAYS):
-                    continue
-                if getattr(exc, "errno", None) == errno.EXDEV:
-                    if self._move_across_volumes(path, dest):
-                        break
-                    return
-                print(f"[SmartFolders] move failed: {exc}")
-                return
-            break
-        else:
-            print(f"[SmartFolders] gave up: {os.path.basename(path)} stayed locked")
+        # os.rename under the hood, never shutil.move: see core/fileops.py.
+        ok, dest, msg = move_file(path, dest_dir, retry_delays=_RETRY_DELAYS)
+        if not ok:
+            print(f"[SmartFolders] move failed for {os.path.basename(path)}: {msg}")
             return
+        if msg:
+            print(f"[SmartFolders] {os.path.basename(path)}: {msg}")
 
         print(f"[SmartFolders] {os.path.basename(path)} -> {game}/")
         # src lets the gallery carry a star along with the file.
         self._bus.emit("obs.file_organized", game=game, path=dest, src=path)
-
-    def _move_across_volumes(self, path: str, dest: str) -> bool:
-        """Copy to another drive, then drop the source. Only reached when the
-        recordings folder and its game subfolder really are on different
-        volumes — a rename cannot cross that boundary."""
-        staging = dest + ".part"
-        try:
-            shutil.copy2(path, staging)
-            os.replace(staging, dest)
-        except OSError as exc:
-            print(f"[SmartFolders] cross-volume copy failed: {exc}")
-            for leftover in (staging,):
-                try:
-                    os.remove(leftover)
-                except OSError:
-                    pass
-            return False
-
-        for attempt, delay in enumerate((0.0,) + _RETRY_DELAYS):
-            if delay:
-                time.sleep(delay)
-            try:
-                os.remove(path)
-                return True
-            except OSError as exc:
-                if getattr(exc, "winerror", None) == 32 and attempt < len(_RETRY_DELAYS):
-                    continue
-                # The copy is in place; a source we cannot delete is a leak, so
-                # say so loudly rather than pretending the move succeeded.
-                print(f"[SmartFolders] copied but could not remove source: {exc}")
-                return True
-        return True

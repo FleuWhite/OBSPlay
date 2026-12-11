@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 import traceback
 
 # Qt's FFmpeg media backend reliably exposes OBS's multiple audio tracks from
@@ -23,12 +24,12 @@ os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PyQt6.QtCore import QTimer                                  # noqa: E402
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal         # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMessageBox            # noqa: E402
 
 from core import (                                               # noqa: E402
     autostart, bootstrap, obs_launcher, obs_locator, paths, single_instance,
-    track_names,
+    track_names, winapi,
 )
 from core.config import Config                                   # noqa: E402
 from core.event_bus import EventBus                              # noqa: E402
@@ -52,6 +53,13 @@ _TEST_EVENTS = (
 )
 
 
+class _TrayBridge(QObject):
+    """Marshals status updates from background threads onto the Qt main thread."""
+
+    status_changed = pyqtSignal(str)
+    message = pyqtSignal(str, str)          # title, text -> tray balloon
+
+
 class OBSPlayApp:
     """Wires the modules together and owns their lifetime."""
 
@@ -66,8 +74,17 @@ class OBSPlayApp:
         )
         self._hotkeys = HotkeyManager()
         self._tray = TrayIcon()
+        self._tray_bridge = _TrayBridge()
+        self._tray_bridge.status_changed.connect(self._tray.set_status)
+        self._tray_bridge.message.connect(self._tray.notify)
         self._modules: list = []
+        self._bus_subs: list[tuple[str, object]] = []
+        self._notifications = None
+        self._gallery = None
+        self._config_timer: QTimer | None = None
+        self._update_timer: QTimer | None = None
         self._stopped = False
+        self._restarting_obs = False
         self._recording_active = False
         self._pending_release: ReleaseInfo | None = None
         self._downloaded_update = ""
@@ -82,9 +99,14 @@ class OBSPlayApp:
         self._updates.download_progress.connect(self._on_update_progress)
         self._updates.downloaded.connect(self._on_update_downloaded)
 
+    def _sub(self, event: str, handler) -> None:
+        self._bus.subscribe(event, handler)
+        self._bus_subs.append((event, handler))
+
     # ------------------------------------------------------------------ startup
 
     def start(self) -> None:
+        UpdateService.prune_old_updates()
         self._build_tray_menu()
 
         notifications = NotificationsModule(self._config, self._bus)
@@ -114,14 +136,14 @@ class OBSPlayApp:
         self._bind_action_hotkeys()
         self._hotkeys.start()
 
-        self._bus.subscribe("obs.connected", lambda **_: self._set_tray_status("Connected"))
-        self._bus.subscribe("obs.disconnected", lambda **_: self._set_tray_status("Waiting for OBS"))
-        self._bus.subscribe("obs.recording_started", lambda **_: self._set_recording_active(True))
-        self._bus.subscribe("obs.recording_stopped", lambda **_: self._set_recording_active(False))
+        self._sub("obs.connected", lambda **_: self._set_tray_status("Connected"))
+        self._sub("obs.disconnected", self._on_obs_disconnected)
+        self._sub("obs.recording_started", lambda **_: self._set_recording_active(True))
+        self._sub("obs.recording_stopped", lambda **_: self._set_recording_active(False))
         # Pin OBS's track routing to each saved clip so the editor can name
         # its audio lanes ("Discord", "Mic/Aux") even after the routing changes.
         for event in ("obs.replay_buffer_saved", "obs.recording_stopped"):
-            self._bus.subscribe(
+            self._sub(
                 event, lambda path="", **_: track_names.snapshot_async(self._ws, path))
 
         # Modules reload their settings from disk when this notices a change,
@@ -174,10 +196,14 @@ class OBSPlayApp:
         track_names.refresh(self._ws)
 
         directory = self._ws.record_directory()
-        if directory and directory != self._config.get("gallery", "recordings_path"):
-            self._config.set("gallery", "recordings_path", directory)
-            self._config.save()
-            self._gallery.refresh()
+        current_dir = self._config.get("gallery", "recordings_path") or ""
+        # A NAS folder (\\server\share) is a legitimate choice made in OBS.
+        if directory:
+            if directory != current_dir:
+                self._config.set("gallery", "recordings_path", directory)
+                self._config.save()
+                if self._gallery is not None:
+                    self._gallery.refresh()
 
     # ------------------------------------------------------------------ tray
 
@@ -187,25 +213,48 @@ class OBSPlayApp:
             on_settings=self._open_settings,
             on_open_recordings=lambda: self._ws.send_command("open_recordings"),
             on_restart_obs=self._restart_obs,
-            on_update=lambda: self._on_update_action(),
+            on_update=self._on_update_action,
             on_toggle_autostart=autostart.set_enabled,
             on_quit=self._quit,
             autostart_enabled=autostart.is_enabled(),
         )
 
     def _set_tray_status(self, status: str) -> None:
-        QTimer.singleShot(0, lambda: self._tray.set_status(status))
+        self._tray_bridge.status_changed.emit(status)
+
+    def _on_obs_disconnected(self, **_) -> None:
+        self._recording_active = False
+        self._set_tray_status("Waiting for OBS")
 
     def _open_settings(self) -> None:
         from ui.settings_window import SettingsWindow
         SettingsWindow.show_singleton(
             self._config, self._ws, on_check_updates=lambda: self._check_for_updates(True),
-            on_test_notification=self._notifications.show_test,
+            on_test_notification=self._notifications.show_test if self._notifications else None,
         )
 
     def _restart_obs(self) -> None:
+        if self._restarting_obs:
+            return
+        if self._recording_active:
+            self._tray.notify("OBS is recording",
+                              "Stop the recording before restarting OBS.")
+            return
+        self._restarting_obs = True
         self._set_tray_status("Restarting OBS…")
-        obs_launcher.restart()
+
+        def _work() -> None:
+            try:
+                obs_launcher.restart()
+            except Exception as exc:
+                print(f"[OBSPlay] OBS restart failed: {exc}")
+                self._tray_bridge.message.emit("Could not restart OBS", str(exc))
+            finally:
+                self._restarting_obs = False
+                if not self._ws.connected:
+                    self._set_tray_status("Waiting for OBS")
+
+        threading.Thread(target=_work, daemon=True, name="RestartOBS").start()
 
     # ------------------------------------------------------------------ updates
 
@@ -213,7 +262,7 @@ class OBSPlayApp:
         self._recording_active = active
 
     def _update_block_reason(self) -> str:
-        if getattr(self, "_gallery", None) and self._gallery.is_busy():
+        if self._gallery is not None and self._gallery.is_busy():
             return "A clip export is still running. Finish or cancel it before updating."
         if self._recording_active:
             return "OBS is recording. Stop the recording before updating OBSPlay."
@@ -242,6 +291,8 @@ class OBSPlayApp:
 
     def _on_updates_current(self) -> None:
         self._update_checking = False
+        self._pending_release = None
+        self._downloaded_update = ""
         self._tray.set_update_action("Check for updates…", True)
         if self._manual_update_check:
             QMessageBox.information(
@@ -251,21 +302,35 @@ class OBSPlayApp:
 
     def _on_update_failed(self, message: str) -> None:
         show_error = self._manual_update_check or self._update_user_visible
+        was_downloading = self._download_in_progress
         self._update_checking = False
         self._download_in_progress = False
         self._update_user_visible = False
-        self._tray.set_update_action("Check for updates…", True)
+        if not was_downloading:
+            self._pending_release = None
+            self._downloaded_update = ""
+        if self._pending_release is not None:
+            self._tray.set_update_action(
+                f"Install update {self._pending_release.version}…", True,
+            )
+        else:
+            self._tray.set_update_action("Check for updates…", True)
         if show_error:
-            QMessageBox.warning(
-                None, "Could not check for updates",
+            box = QMessageBox(
+                QMessageBox.Icon.Warning,
+                "Could not check for updates" if not was_downloading else "Could not download update",
                 f"Your current version is still safe to use.\n\n{message}",
             )
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.exec()
         else:
             print(f"[Updates] {message}")
         self._manual_update_check = False
 
     def _on_update_available(self, release: ReleaseInfo) -> None:
         self._update_checking = False
+        if self._pending_release is None or self._pending_release.version != release.version:
+            self._downloaded_update = ""
         self._pending_release = release
         self._tray.set_update_action(f"Install update {release.version}…", True)
         if self._manual_update_check:
@@ -279,8 +344,11 @@ class OBSPlayApp:
 
     def _on_update_action(self) -> None:
         if self._downloaded_update and self._pending_release:
-            self._install_downloaded_update()
-        elif self._pending_release:
+            if os.path.isfile(self._downloaded_update):
+                self._install_downloaded_update()
+                return
+            self._downloaded_update = ""
+        if self._pending_release:
             self._offer_update(self._pending_release)
         else:
             self._check_for_updates(True)
@@ -291,14 +359,15 @@ class OBSPlayApp:
             QMessageBox.information(None, "Update ready", reason)
             return
         notes = release.notes or "This update contains improvements and bug fixes."
-        answer = QMessageBox.question(
-            None,
+        box = QMessageBox(
+            QMessageBox.Icon.Question,
             f"Install OBSPlay {release.version}?",
             f"{notes}\n\nOBSPlay will restart. Your settings, OBS profile and clips will be kept.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
         )
-        if answer != QMessageBox.StandardButton.Yes:
+        box.setDefaultButton(QMessageBox.StandardButton.Yes)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        if box.exec() != int(QMessageBox.StandardButton.Yes):
             return
         self._download_in_progress = True
         self._update_user_visible = True
@@ -326,27 +395,53 @@ class OBSPlayApp:
         if reason:
             QMessageBox.information(None, "Cannot update yet", reason)
             return
+        expected_sha = self._pending_release.sha256 if self._pending_release else ""
+        expected_size = self._pending_release.size if self._pending_release else 0
         try:
-            self._updates.launch_installer(self._downloaded_update)
+            self._updates.launch_installer(
+                self._downloaded_update,
+                expected_sha256=expected_sha,
+                expected_size=expected_size,
+            )
         except Exception as exc:
-            QMessageBox.warning(None, "Could not start the update", str(exc))
+            box = QMessageBox(QMessageBox.Icon.Warning, "Could not start the update", str(exc))
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.exec()
+            self._downloaded_update = ""
             return
         self._tray.set_update_action("Installing update…", False)
         # The copied updater helper is now waiting on this process handle. A
-        # clean quit releases the global mutex before Inno Setup starts.
+        # clean quit releases the single-instance mutex before Inno Setup starts.
         QTimer.singleShot(100, self._quit)
 
     def stop(self) -> None:
         if self._stopped:
             return
         self._stopped = True
+        if self._config_timer is not None:
+            self._config_timer.stop()
+        if self._update_timer is not None:
+            self._update_timer.stop()
+        settings_mod = sys.modules.get("ui.settings_window")
+        if settings_mod is not None:
+            try:
+                settings_mod.SettingsWindow.close_singleton()
+            except Exception:
+                pass
+        for event, handler in self._bus_subs:
+            self._bus.unsubscribe(event, handler)
+        self._bus_subs.clear()
         for module in self._modules:
             try:
                 module.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[OBSPlay] module stop failed: {exc}")
         self._hotkeys.stop()
         self._ws.stop()
+        try:
+            self._tray.hide()
+        except Exception:
+            pass
 
     def _quit(self) -> None:
         self.stop()
@@ -362,8 +457,51 @@ class OBSPlayApp:
             QTimer.singleShot(500 + index * 1200, lambda e=event: self._bus.emit(e))
 
 
+class _BoundedLogStream:
+    """Line-buffered file writer that caps ``obsplay.log`` during long sessions."""
+
+    _MAX_BYTES = 2_000_000
+
+    def __init__(self, path: str) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._fh = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+        try:
+            self._size = os.path.getsize(path)
+        except OSError:
+            self._size = 0
+
+    def write(self, text: str) -> int:
+        if not text:
+            return 0
+        with self._lock:
+            encoded_len = len(text.encode("utf-8", errors="replace"))
+            if self._size + encoded_len > self._MAX_BYTES:
+                try:
+                    self._fh.close()
+                    self._fh = open(
+                        self._path, "w", encoding="utf-8", errors="replace", buffering=1,
+                    )
+                    self._size = 0
+                except OSError:
+                    return 0
+            try:
+                n = self._fh.write(text)
+                self._size += encoded_len
+                return n
+            except OSError:
+                return 0
+
+    def flush(self) -> None:
+        with self._lock:
+            try:
+                self._fh.flush()
+            except OSError:
+                pass
+
+
 def _setup_logging() -> None:
-    """Send print/traceback output to a log file when there is no console.
+    """Send print/traceback output to a bounded log file when there is no console.
 
     Autostart runs the app under pythonw, which leaves stdout and stderr as
     None — without this, a crash at logon would leave nothing to look at.
@@ -373,19 +511,36 @@ def _setup_logging() -> None:
         return
     try:
         log_file = paths.log_path()
-        # Truncate rather than rotate: only the current session matters, and an
-        # unbounded log on someone else's machine is its own bug.
-        if os.path.exists(log_file) and os.path.getsize(log_file) > 2_000_000:
+        if os.path.exists(log_file) and os.path.getsize(log_file) > _BoundedLogStream._MAX_BYTES:
             os.remove(log_file)
-        stream = open(log_file, "a", encoding="utf-8", buffering=1)
+        stream = _BoundedLogStream(log_file)
         sys.stdout = stream
         sys.stderr = stream
     except OSError:
         pass   # logging is a convenience, never a reason to fail startup
 
 
+def _log_unhandled(exc_type, exc, tb) -> None:
+    """Log an exception that escaped a Qt slot instead of aborting.
+
+    With the default hook PyQt6 calls qFatal for any exception raised inside a
+    slot or timer callback, which kills the tray app on the spot.  One broken
+    handler should cost one action, not the whole process.
+    """
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc, tb)
+        return
+    print("[OBSPlay] Unhandled exception:\n"
+          + "".join(traceback.format_exception(exc_type, exc, tb)), flush=True)
+
+
 def _fatal(message: str) -> None:
-    QMessageBox.critical(None, "OBSPlay", message)
+    if QApplication.instance() is not None:
+        box = QMessageBox(QMessageBox.Icon.Critical, "OBSPlay", message)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.exec()
+    else:
+        winapi.show_message_box("OBSPlay", message)
 
 
 def _exit_after_cancelled_setup(wizard) -> None:
@@ -404,7 +559,8 @@ def _exit_after_cancelled_setup(wizard) -> None:
                 worker.wait(3000)
         except Exception:
             pass
-    sys.stdout.flush() if sys.stdout else None
+    if sys.stdout:
+        sys.stdout.flush()
     os._exit(0)
 
 
@@ -417,6 +573,7 @@ def main() -> int:
     args = parser.parse_args()
 
     _setup_logging()
+    sys.excepthook = _log_unhandled
 
     if not single_instance.acquire():
         return 0   # already running; the tray icon is the user's entry point
@@ -439,7 +596,7 @@ def main() -> int:
 
     if not first_run:
         try:
-            connection = bootstrap.ensure_running()
+            connection = bootstrap.ensure_running(config=config)
         except bootstrap.ObsNotFound:
             # OBS was moved or uninstalled since setup — fall back to the wizard
             # so the user can point at it again instead of hitting a dead end.
@@ -453,11 +610,20 @@ def main() -> int:
         if wizard.exec() != int(SetupWizard.DialogCode.Accepted):
             _exit_after_cancelled_setup(wizard)
         info = wizard.result_info
+        wizard.deleteLater()
+        del wizard
         connection = {"port": info["port"], "password": info["password"]}
         config.set("core", "obs_profile_schema_version", bootstrap.SETUP_VERSION)
         if info.get("obs_path"):
             config.set("core", "obs_path", info["obs_path"])
         config.update("gallery", {"recordings_path": info["recordings_dir"]})
+        profile = info.get("profile") or {}
+        if profile:
+            config.update("recording", {
+                "quality": profile.get("quality", "balanced"),
+                "fps": int(profile.get("fps", 60)),
+                "replay_seconds": int(profile.get("replay_seconds", 300)),
+            })
         config.save()
         summary = profile_summary(info)
 

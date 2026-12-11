@@ -11,16 +11,16 @@ The whole window is click-through; it never takes input.
 """
 from __future__ import annotations
 
-import ctypes
 import math
 import time
 
 from PyQt6 import sip
 from PyQt6.QtCore import Qt, QPoint, QEasingCurve, QRectF
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from ui import anim, tokens as T
+from core import winapi as _winapi
 
 _H        = 36          # capsule height
 _PAD      = 4
@@ -29,24 +29,6 @@ _SEG_GAP  = 2
 _FADE_MS  = 180
 _SEG_TAU  = 0.06        # s; segment width approaches its target exponentially
 
-# ---------------------------------------------------------------------------
-# Win32 click-through
-# ---------------------------------------------------------------------------
-
-_GWL_EXSTYLE      = -20
-_WS_EX_LAYERED    = 0x00080000
-_WS_EX_TRANSPARENT = 0x00000020
-_WS_EX_TOOLWINDOW  = 0x00000080
-_WS_EX_NOACTIVATE  = 0x08000000
-
-
-def _apply_click_through(hwnd: int) -> None:
-    try:
-        ex = ctypes.windll.user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-        ex |= _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE
-        ctypes.windll.user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex)
-    except Exception:
-        pass
 
 
 def _screen_geometry(monitor: int):
@@ -136,7 +118,7 @@ class IndicatorWidget(QWidget):
 
     def show(self) -> None:
         super().show()
-        _apply_click_through(int(self.winId()))
+        _winapi.apply_click_through(int(self.winId()))
 
     # ------------------------------------------------------------------
     # Geometry

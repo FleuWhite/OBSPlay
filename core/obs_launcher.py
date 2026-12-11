@@ -7,15 +7,12 @@ OBS opens as a normal window rather than hidden in the tray.
 """
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import ctypes.wintypes
-import os
 import subprocess
-import sys
 import time
 
-from core import obs_locator, obs_setup
+from core import obs_locator, obs_setup, winapi
 
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -25,6 +22,19 @@ _EnumWindowsProc = ctypes.WINFUNCTYPE(
     ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM
 )
 
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_user32.GetWindowThreadProcessId.argtypes = [
+    ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.DWORD),
+]
+_user32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
+_user32.EnumWindows.argtypes = [_EnumWindowsProc, ctypes.wintypes.LPARAM]
+_user32.EnumWindows.restype = ctypes.wintypes.BOOL
+_user32.PostMessageW.argtypes = [
+    ctypes.wintypes.HWND, ctypes.wintypes.UINT,
+    ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM,
+]
+_user32.PostMessageW.restype = ctypes.wintypes.BOOL
+
 
 def _top_level_windows_for(pids: set[int]) -> list[int]:
     """Top-level window handles belonging to any of these processes."""
@@ -32,12 +42,12 @@ def _top_level_windows_for(pids: set[int]) -> list[int]:
 
     def _callback(hwnd, _lparam):
         pid = ctypes.wintypes.DWORD()
-        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value in pids:
-            handles.append(hwnd)
+            handles.append(int(hwnd))
         return True
 
-    ctypes.windll.user32.EnumWindows(_EnumWindowsProc(_callback), 0)
+    _user32.EnumWindows(_EnumWindowsProc(_callback), 0)
     return handles
 
 
@@ -71,33 +81,12 @@ def launch(
 
     # OBS resolves its plugin and data paths relative to the working directory,
     # so it must be launched from bin/64bit.
-    with _plain_dll_search():
+    with winapi.plain_dll_search():
         return subprocess.Popen(
             args,
             cwd=bin_dir,
             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | _NO_WIN,
         )
-
-
-@contextlib.contextmanager
-def _plain_dll_search():
-    """Start children without the frozen app's DLL directory.
-
-    The PyInstaller bootloader calls SetDllDirectory(_internal), and child
-    processes inherit it: OBS then loaded our VCRUNTIME140 DLLs, ran on the
-    wrong runtime and kept _internal locked, so a rebuild or upgrade failed
-    with "Access is denied" until OBS was closed.
-    """
-    meipass = getattr(sys, "_MEIPASS", None)
-    if not meipass:
-        yield
-        return
-    kernel32 = ctypes.windll.kernel32
-    kernel32.SetDllDirectoryW(None)
-    try:
-        yield
-    finally:
-        kernel32.SetDllDirectoryW(meipass)
 
 
 def request_close() -> bool:
@@ -110,7 +99,7 @@ def request_close() -> bool:
     if not pids:
         return False
     for hwnd in _top_level_windows_for(pids):
-        ctypes.windll.user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
+        _user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
     return True
 
 
@@ -132,8 +121,13 @@ def stop(timeout: float = 25.0) -> bool:
 
 
 def restart(**launch_kwargs) -> subprocess.Popen | None:
-    """Close OBS, wait for the process to release its config, then start it again."""
-    stop()
+    """Close OBS, wait for the process to release its config, then start it again.
+
+    Raises RuntimeError when OBS does not exit (it asks "stop recording?" or
+    hangs): launching anyway would put a second obs64.exe next to the live one.
+    """
+    if not stop():
+        raise RuntimeError("OBS did not close. Close it manually and try again.")
     # OBS writes its ini files during shutdown; give the last flush a moment to
     # land before anything reads or rewrites them.
     time.sleep(0.5)

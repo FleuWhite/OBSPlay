@@ -1,8 +1,8 @@
 """
 Thumbnails, posters and scrub strips for the gallery.
 
-Three separate on-disk caches in %TEMP%, because they have very different
-lifetimes and costs:
+Three separate on-disk caches under ``%LOCALAPPDATA%\\OBSPlay\\cache``, because
+they have very different lifetimes and costs:
 
   * tile thumbnails (~360 px) — one per clip, held in memory by the gallery for
     every file it knows about, so they are deliberately small;
@@ -11,10 +11,16 @@ lifetimes and costs:
 
 Durations live in a sidecar JSON next to those caches, keyed by path + mtime,
 so a rescan of a large library costs zero ffprobe calls.
+
+Thread safety: background workers decode ``QImage`` (pure CPU memory, safe off
+the GUI thread) and never construct ``QPixmap``.  GUI-thread callers convert to
+``QPixmap`` via :func:`to_pixmap` (or call :func:`get_sync` / :func:`cached_poster`
+strictly from the Qt main thread).
 """
 from __future__ import annotations
 
 import atexit
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -23,12 +29,13 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Callable
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QImage, QPixmap
 
-from core import paths as _paths
+from core import paths as _paths, winapi as _winapi
 
 # Suppress console windows on Windows for every spawned subprocess
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -40,17 +47,35 @@ POSTER_W = 1280     # player poster before first frame is decoded
 
 IMAGE_EXTS = frozenset((".png", ".jpg", ".jpeg"))
 
-_CACHE_DIR  = os.path.join(_TEMP, "obsplay_thumbs_360_v3")
-_POSTER_DIR = os.path.join(_TEMP, "obsplay_posters_1280_v1")
-_SCRUB_DIR  = os.path.join(_TEMP, "obsplay_scrub_360_v1")
-_DUR_CACHE  = os.path.join(_TEMP, "obsplay_durations_v1.json")
+_CACHE_DIR  = _paths.cache_dir("thumbs_360_v3")
+_POSTER_DIR = _paths.cache_dir("posters_1280_v1")
+_SCRUB_DIR  = _paths.cache_dir("scrub_360_v1")
+_DUR_CACHE  = os.path.join(_paths.cache_dir(), "durations_v1.json")
 
-# Caches from earlier versions; the 1280 px one cost ~3.7 MB of RAM per clip.
-_LEGACY_CACHE_DIRS = ("obsplay_thumbs", "obsplay_thumbs_1280", "obsplay_thumbs_1280_v2")
+_MAX_THUMBS_BYTES  = 150 * 1024 * 1024
+_MAX_POSTERS_BYTES = 200 * 1024 * 1024
+_MAX_SCRUB_BYTES   = 250 * 1024 * 1024
+_MAX_DUR_ENTRIES   = 4000
+_MAX_PREFETCHED    = 512
+
+# Legacy %TEMP% cache folders from earlier versions (migrated into %LOCALAPPDATA%).
+_LEGACY_TEMP_DIRS = (
+    "obsplay_thumbs",
+    "obsplay_thumbs_1280",
+    "obsplay_thumbs_1280_v2",
+    "obsplay_thumbs_360_v3",
+    "obsplay_posters_1280_v1",
+    "obsplay_scrub_360_v1",
+    "obsplay_waveforms_v1",
+    "obsplay_preview_mix",
+)
+_LEGACY_TEMP_FILES = ("obsplay_durations_v1.json",)
 
 _LOCK = threading.Lock()
 _FFMPEG: str = ""
 _FFMPEG_SEARCHED = False
+_FFPROBE: str = ""
+_FFPROBE_SEARCHED = False
 
 _COMMON_FF = [
     r"C:\Program Files\obs-studio\bin\64bit\ffmpeg.exe",
@@ -62,13 +87,23 @@ _COMMON_FF = [
 _SEM = threading.Semaphore(2)
 
 
-def _run(args: list, timeout: int = 20) -> subprocess.CompletedProcess:
-    return subprocess.run(
+def run_tool(args: list[str], timeout: int = 20, text: bool = False) -> subprocess.CompletedProcess:
+    """Run a helper binary (ffmpeg/ffprobe) attached to the shared Kill-On-Close job."""
+    proc = subprocess.Popen(
         args,
-        capture_output=True,
-        timeout=timeout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
         creationflags=_NO_WIN,
     )
+    _winapi.assign_process_to_shared_job(int(proc._handle))
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
 
 
 def _find_ffmpeg() -> str | None:
@@ -83,40 +118,75 @@ def _find_ffmpeg() -> str | None:
         if bundled:
             _FFMPEG = bundled
             return bundled
-        for name in ("ffmpeg", "ffmpeg.exe"):
+        if _paths.is_packaged():
+            _FFMPEG = ""
+            return None
+        which = shutil.which("ffmpeg")
+        if which:
             try:
-                if _run([name, "-version"], timeout=5).returncode == 0:
-                    _FFMPEG = name
-                    return name
+                if run_tool([which, "-version"], timeout=5).returncode == 0:
+                    _FFMPEG = which
+                    return which
             except Exception:
                 pass
         for p in _COMMON_FF:
             if os.path.isfile(p):
                 try:
-                    if _run([p, "-version"], timeout=5).returncode == 0:
+                    if run_tool([p, "-version"], timeout=5).returncode == 0:
                         _FFMPEG = p
                         return p
                 except Exception:
                     pass
-        _FFMPEG = "NOT_FOUND"
+        _FFMPEG = ""
         return None
 
 
-def _ffmpeg() -> str | None:
+def find_ffprobe() -> str | None:
+    """Locate ffprobe alongside ffmpeg (bundled-only in packaged builds)."""
+    global _FFPROBE, _FFPROBE_SEARCHED
+    with _LOCK:
+        if _FFPROBE_SEARCHED:
+            return _FFPROBE or None
+        _FFPROBE_SEARCHED = True
+        bundled = _paths.bundled_ffprobe()
+        if bundled:
+            _FFPROBE = bundled
+            return bundled
+        if _paths.is_packaged():
+            _FFPROBE = ""
+            return None
     ff = _find_ffmpeg()
-    return None if not ff or ff == "NOT_FOUND" else ff
+    found = ""
+    if ff:
+        folder = os.path.dirname(ff)
+        if folder:
+            for name in ("ffprobe.exe", "ffprobe"):
+                cand = os.path.join(folder, name)
+                if os.path.isfile(cand):
+                    found = cand
+                    break
+    if not found:
+        found = shutil.which("ffprobe") or ""
+    with _LOCK:
+        _FFPROBE = found
+        return _FFPROBE or None
 
 
 # ---------------------------------------------------------------------------
 # Background workers
 # ---------------------------------------------------------------------------
-# A fixed pool instead of a thread per file: a 262-clip library used to spawn
-# 262 threads (and 262 ffprobes) on every scan.
+# Fixed pools instead of spawning an unbounded thread per clip or hover.
 
 _JOBS: "queue.Queue[Callable[[], None]]" = queue.Queue()
 _POOL_LOCK = threading.Lock()
 _POOL_STARTED = False
 _POOL_SIZE = 2
+
+_POSTER_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ThumbPoster")
+_SCRUB_POOL  = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ThumbScrub")
+_INFLIGHT_LOCK = threading.Lock()
+_POSTER_INFLIGHT: dict[str, list[Callable[[str, QImage | None], None]]] = {}
+_SCRUB_INFLIGHT: dict[tuple[str, int], list[Callable[[str, list[QImage]], None]]] = {}
 
 
 def _worker() -> None:
@@ -124,8 +194,8 @@ def _worker() -> None:
         fn = _JOBS.get()
         try:
             fn()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[Thumbnailer] worker error: {exc}")
         finally:
             _JOBS.task_done()
 
@@ -194,7 +264,15 @@ def store_duration(path: str, dur: float, mtime: float | None = None) -> None:
         except OSError:
             return
     with _DUR_LOCK:
-        _dur_map()[_dur_key(path)] = [mtime, dur]
+        dmap = _dur_map()
+        dmap[_dur_key(path)] = [mtime, dur]
+        if len(dmap) > _MAX_DUR_ENTRIES:
+            oldest = sorted(
+                dmap.items(),
+                key=lambda kv: kv[1][0] if isinstance(kv[1], list) and kv[1] else 0,
+            )[: len(dmap) - _MAX_DUR_ENTRIES]
+            for k, _ in oldest:
+                dmap.pop(k, None)
         _dur_mark_dirty()
 
 
@@ -218,6 +296,7 @@ def _dur_flush() -> None:
         blob = json.dumps(_DUR, separators=(",", ":"))
     tmp = f"{_DUR_CACHE}.{os.getpid()}.tmp"
     try:
+        os.makedirs(os.path.dirname(_DUR_CACHE), exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(blob)
         os.replace(tmp, _DUR_CACHE)
@@ -243,20 +322,18 @@ def probe_duration(path: str, mtime: float | None = None) -> float:
 
 
 def _probe_duration(video_path: str) -> float:
-    ffprobe = _paths.bundled_ffprobe()
-    if not ffprobe:
-        ff = _ffmpeg()
-        if not ff:
-            return 0.0
-        ffprobe = ff.replace("ffmpeg", "ffprobe")
-        if not os.path.isfile(ffprobe):
-            return 0.0
+    ffprobe = find_ffprobe()
+    if not ffprobe or not video_path:
+        return 0.0
     try:
-        r = subprocess.run(
-            [ffprobe, "-v", "quiet", "-print_format", "json",
-             "-show_format", video_path],
-            capture_output=True, timeout=10, text=True,
-            creationflags=_NO_WIN,
+        r = run_tool(
+            [
+                ffprobe, "-protocol_whitelist", "file",
+                "-v", "quiet", "-print_format", "json",
+                "-show_format", "-i", os.path.abspath(video_path),
+            ],
+            timeout=10,
+            text=True,
         )
         return float(json.loads(r.stdout)["format"]["duration"])
     except Exception:
@@ -267,8 +344,17 @@ def _probe_duration(video_path: str) -> float:
 # Cache paths / frame extraction
 # ---------------------------------------------------------------------------
 
+def _stat_sig(path: str) -> str:
+    try:
+        st = os.stat(path)
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return ""
+
+
 def _hash(path: str) -> str:
-    return hashlib.md5(os.path.normcase(path).encode("utf-8", errors="replace")).hexdigest()
+    key = f"{os.path.normcase(os.path.abspath(path))}|{_stat_sig(path)}"
+    return hashlib.md5(key.encode("utf-8", errors="replace")).hexdigest()
 
 
 def _thumb_path(video_path: str) -> str:
@@ -283,11 +369,23 @@ def is_image(path: str) -> bool:
     return os.path.splitext(path)[1].lower() in IMAGE_EXTS
 
 
-def _load(path: str) -> QPixmap | None:
+def _load_image(path: str) -> QImage | None:
     if os.path.exists(path):
-        px = QPixmap(path)
-        if not px.isNull():
-            return px
+        img = QImage(path)
+        if not img.isNull():
+            return img
+    return None
+
+
+def to_pixmap(obj: QImage | QPixmap | None) -> QPixmap | None:
+    """Convert a ``QImage`` to ``QPixmap`` on the Qt GUI thread."""
+    if obj is None:
+        return None
+    if isinstance(obj, QPixmap):
+        return obj if not obj.isNull() else None
+    if isinstance(obj, QImage) and not obj.isNull():
+        px = QPixmap.fromImage(obj)
+        return px if not px.isNull() else None
     return None
 
 
@@ -305,14 +403,20 @@ def _shrink_image(src: str, dst: str, width: int) -> bool:
         return False
     if img.width() > width:
         img = img.scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
-    tmp = f"{dst}.{os.getpid()}.tmp"
+    tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         if not img.save(tmp, "JPG", 88):
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
             return False
         os.replace(tmp, dst)
     except OSError:
         try:
-            os.remove(tmp)
+            if os.path.exists(tmp):
+                os.remove(tmp)
         except OSError:
             pass
         return False
@@ -321,13 +425,17 @@ def _shrink_image(src: str, dst: str, width: int) -> bool:
 
 def _grab_frame(src: str, seek_s: float, dst: str, width: int) -> bool:
     """Single frame at seek_s. Caller owns _SEM."""
-    ff = _ffmpeg()
+    ff = _find_ffmpeg()
     if not ff:
         return False
     try:
-        _run([ff, "-y", "-hide_banner", "-loglevel", "error",
-              "-ss", f"{seek_s:.3f}", "-i", src,
-              "-frames:v", "1", "-vf", f"scale={width}:-2", "-q:v", "3", dst])
+        run_tool([
+            ff, "-protocol_whitelist", "file",
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{seek_s:.3f}", "-i", os.path.abspath(src),
+            "-frames:v", "1", "-vf", f"scale={width}:-2", "-q:v", "3",
+            "-update", "1", dst,
+        ])
     except Exception:
         return False
     return _written(dst)
@@ -339,17 +447,19 @@ def _extract_frames(src: str, jobs: list[tuple[float, str]]) -> None:
     each is a cheap input-seek, instead of decoding the whole file once.
     Caller owns _SEM.
     """
-    ff = _ffmpeg()
+    ff = _find_ffmpeg()
     if not ff:
         return
+    abs_src = os.path.abspath(src)
     args = [ff, "-y", "-hide_banner", "-loglevel", "error"]
     for t, _ in jobs:
-        args += ["-ss", f"{t:.3f}", "-i", src]
+        # -protocol_whitelist is a per-input option: repeat it for each -i.
+        args += ["-protocol_whitelist", "file", "-ss", f"{t:.3f}", "-i", abs_src]
     for i, (_, dst) in enumerate(jobs):
         args += ["-map", f"{i}:v:0", "-frames:v", "1",
-                 "-vf", f"scale={THUMB_W}:-2", "-q:v", "4", dst]
+                 "-vf", f"scale={THUMB_W}:-2", "-q:v", "4", "-update", "1", dst]
     try:
-        _run(args, timeout=20 + 4 * len(jobs))
+        run_tool(args, timeout=20 + 4 * len(jobs))
     except Exception:
         pass
     # One bad seek aborts the whole batch — redo the stragglers individually.
@@ -362,21 +472,25 @@ def _extract_frames(src: str, jobs: list[tuple[float, str]]) -> None:
 # Public API
 # ---------------------------------------------------------------------------
 
+def get_sync_image(video_path: str) -> QImage | None:
+    """Thread-safe cached tile thumbnail (~THUMB_W wide, no generation), or None."""
+    return _load_image(_thumb_path(video_path))
+
+
 def get_sync(video_path: str) -> QPixmap | None:
-    """Cached tile thumbnail (~THUMB_W wide, no generation), or None."""
-    return _load(_thumb_path(video_path))
+    """GUI-thread cached tile thumbnail (~THUMB_W wide, no generation), or None."""
+    return to_pixmap(get_sync_image(video_path))
 
 
-def get_poster(video_path: str) -> QPixmap | None:
+def get_poster(video_path: str) -> QImage | None:
     """
     Large frame (~POSTER_W wide) for the player, generated on demand and cached
-    apart from the tile thumbnails. Blocking — call off the GUI thread, or use
-    request_poster().
+    apart from the tile thumbnails. Blocking and thread-safe (returns QImage).
     """
     pp = _poster_path(video_path)
-    px = _load(pp)
-    if px is not None:
-        return px
+    img = _load_image(pp)
+    if img is not None:
+        return img
     try:
         os.makedirs(_POSTER_DIR, exist_ok=True)
     except OSError:
@@ -386,17 +500,17 @@ def get_poster(video_path: str) -> QPixmap | None:
     else:
         with _SEM:
             ok = _grab_frame(video_path, 0.0, pp, POSTER_W)
-    return _load(pp) if ok else None
+    return _load_image(pp) if ok else None
 
 
 _prefetched: set[str] = set()
+_prefetched_lock = threading.Lock()
 
 
 def cached_poster(video_path: str) -> QPixmap | None:
-    """The 1280 px poster if it is already on disk — a quick file read, safe
-    on the GUI thread.  None when it has not been generated yet."""
+    """The 1280 px poster if it is already on disk — GUI-thread only."""
     pp = _poster_path(video_path)
-    return _load(pp) if _written(pp) else None
+    return to_pixmap(_load_image(pp)) if _written(pp) else None
 
 
 def prefetch_poster(video_path: str) -> None:
@@ -404,74 +518,94 @@ def prefetch_poster(video_path: str) -> None:
     session).  Tiles call this on hover, so by the time the click opens the
     player the sharp frame is usually waiting on disk and the player never
     swaps a blurry thumbnail for it in front of the user."""
-    if not video_path or video_path in _prefetched or is_image(video_path):
+    if not video_path or is_image(video_path):
         return
+    key = _dur_key(video_path)
+    with _prefetched_lock:
+        if key in _prefetched:
+            return
+        if len(_prefetched) >= _MAX_PREFETCHED:
+            _prefetched.clear()
+        _prefetched.add(key)
     if _written(_poster_path(video_path)):
         return
-    _prefetched.add(video_path)
-    request_poster(video_path, lambda _p, _px: None)
+    request_poster(video_path, lambda _p, _img: None)
 
 
 def request_poster(video_path: str,
-                   callback: Callable[[str, QPixmap | None], None]) -> None:
-    """Async get_poster(). Calls callback(path, pixmap|None)."""
-    def _work():
-        px = None
-        try:
-            px = get_poster(video_path)
-        except Exception:
-            pass
-        callback(video_path, px)
+                   callback: Callable[[str, QImage | None], None]) -> None:
+    """Async get_poster(). Calls callback(path, image|None) from a worker thread."""
+    key = _dur_key(video_path)
+    with _INFLIGHT_LOCK:
+        waiters = _POSTER_INFLIGHT.get(key)
+        if waiters is not None:
+            waiters.append(callback)
+            return
+        _POSTER_INFLIGHT[key] = [callback]
 
-    threading.Thread(target=_work, daemon=True, name="ThumbPoster").start()
+    def _work() -> None:
+        img = None
+        try:
+            img = get_poster(video_path)
+        except Exception as exc:
+            print(f"[Thumbnailer] poster failed for {video_path}: {exc}")
+        with _INFLIGHT_LOCK:
+            cbs = _POSTER_INFLIGHT.pop(key, [])
+        for cb in cbs:
+            try:
+                cb(video_path, img)
+            except Exception as exc:
+                print(f"[Thumbnailer] poster callback error: {exc}")
+
+    _POSTER_POOL.submit(_work)
 
 
 def request(
     video_path: str,
-    callback: Callable[[str, QPixmap | None, float], None],
+    callback: Callable[[str, QImage | None, float], None],
     seek_s: float = 0.0,
 ) -> None:
     """
     Generate the tile thumbnail + resolve the duration in background.
-    Calls callback(path, pixmap|None, duration_s) exactly once; the callback
+    Calls callback(path, image|None, duration_s) exactly once; the callback
     runs inline when everything is already cached.
     """
     tp = _thumb_path(video_path)
-    cached_px = get_sync(video_path)
+    cached_img = get_sync_image(video_path)
 
     if is_image(video_path):
-        if cached_px is not None:
-            callback(video_path, cached_px, 0.0)
+        if cached_img is not None:
+            callback(video_path, cached_img, 0.0)
             return
 
-        def _image_work():
+        def _image_work() -> None:
             os.makedirs(_CACHE_DIR, exist_ok=True)
             _shrink_image(video_path, tp, THUMB_W)
-            callback(video_path, _load(tp), 0.0)
+            callback(video_path, _load_image(tp), 0.0)
 
         _submit(_image_work)
         return
 
     dur = cached_duration(video_path)
-    if cached_px is not None and dur is not None:
-        callback(video_path, cached_px, dur)
+    if cached_img is not None and dur is not None:
+        callback(video_path, cached_img, dur)
         return
 
-    if cached_px is not None:
-        def _dur_only():
+    if cached_img is not None:
+        def _dur_only() -> None:
             with _SEM:
                 d = probe_duration(video_path)
-            callback(video_path, cached_px, d)
+            callback(video_path, cached_img, d)
 
         _submit(_dur_only)
         return
 
-    def _work():
+    def _work() -> None:
         os.makedirs(_CACHE_DIR, exist_ok=True)
         with _SEM:
             _grab_frame(video_path, seek_s, tp, THUMB_W)
             d = probe_duration(video_path)
-        callback(video_path, _load(tp), d)
+        callback(video_path, _load_image(tp), d)
 
     _submit(_work)
 
@@ -479,34 +613,47 @@ def request(
 def request_scrub_frames(
     video_path: str,
     count: int,
-    callback: Callable[[str, list], None],
+    callback: Callable[[str, list[QImage]], None],
 ) -> None:
     """
     Extract `count` frames spread evenly over the clip (~THUMB_W wide) for the
-    hover preview, cached on disk. Calls callback(path, frames) once; the list
-    may be shorter than `count` if extraction partly failed.
+    hover preview, cached on disk. Calls callback(path, list[QImage]) once from
+    a worker thread; the list may be shorter than `count` if extraction partly failed.
     """
     count = max(1, int(count))
+    key = (_dur_key(video_path), count)
+    with _INFLIGHT_LOCK:
+        waiters = _SCRUB_INFLIGHT.get(key)
+        if waiters is not None:
+            waiters.append(callback)
+            return
+        _SCRUB_INFLIGHT[key] = [callback]
 
-    def _work():
-        frames: list = []
+    def _work() -> None:
+        frames: list[QImage] = []
         try:
             frames = _scrub_frames(video_path, count)
-        except Exception:
-            pass
-        callback(video_path, frames)
+        except Exception as exc:
+            print(f"[Thumbnailer] scrub frames failed for {video_path}: {exc}")
+        with _INFLIGHT_LOCK:
+            cbs = _SCRUB_INFLIGHT.pop(key, [])
+        for cb in cbs:
+            try:
+                cb(video_path, frames)
+            except Exception as exc:
+                print(f"[Thumbnailer] scrub callback error: {exc}")
 
-    threading.Thread(target=_work, daemon=True, name="ThumbScrub").start()
+    _SCRUB_POOL.submit(_work)
 
 
-def _scrub_frames(src: str, count: int) -> list:
+def _scrub_frames(src: str, count: int) -> list[QImage]:
     if is_image(src):
-        px = get_sync(src)
-        if px is None:
+        img = get_sync_image(src)
+        if img is None:
             os.makedirs(_CACHE_DIR, exist_ok=True)
             if _shrink_image(src, _thumb_path(src), THUMB_W):
-                px = get_sync(src)
-        return [px] if px is not None else []
+                img = get_sync_image(src)
+        return [img] if img is not None else []
 
     strip_dir = os.path.join(_SCRUB_DIR, f"{_hash(src)}_{count}")
     files = [os.path.join(strip_dir, f"{i:03d}.jpg") for i in range(count)]
@@ -515,8 +662,8 @@ def _scrub_frames(src: str, count: int) -> list:
     if missing:
         dur = probe_duration(src)
         if dur <= 0:
-            px = get_sync(src)
-            return [px] if px is not None else []
+            img = get_sync_image(src)
+            return [img] if img is not None else []
         # Half-step offsets keep us off the first and last frame, which are the
         # ones most likely to be black.
         times = [dur * (i + 0.5) / count for i in range(count)]
@@ -524,12 +671,24 @@ def _scrub_frames(src: str, count: int) -> list:
         with _SEM:
             _extract_frames(src, [(times[i], files[i]) for i in missing])
 
-    out = []
+    out: list[QImage] = []
     for f in files:
-        px = _load(f)
-        if px is not None:
-            out.append(px)
+        img = _load_image(f)
+        if img is not None:
+            out.append(img)
     return out
+
+
+def invalidate(video_path: str) -> None:
+    """Drop cached metadata for a clip that was deleted, renamed, or moved."""
+    if not video_path:
+        return
+    key = _dur_key(video_path)
+    with _DUR_LOCK:
+        if _dur_map().pop(key, None) is not None:
+            _dur_mark_dirty()
+    with _prefetched_lock:
+        _prefetched.discard(key)
 
 
 def fmt_duration(secs: float) -> str:
@@ -538,9 +697,88 @@ def fmt_duration(secs: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def _purge_legacy_caches() -> None:
-    for name in _LEGACY_CACHE_DIRS:
+def _prune_flat_dir(directory: str, max_bytes: int, max_age_days: int) -> None:
+    try:
+        entries = []
+        now = time.time()
+        cutoff = now - max_age_days * 86400
+        total = 0
+        for e in os.scandir(directory):
+            if not e.is_file(follow_symlinks=False):
+                continue
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if st.st_mtime < cutoff:
+                try:
+                    os.remove(e.path)
+                except OSError:
+                    pass
+                continue
+            entries.append((st.st_mtime, st.st_size, e.path))
+            total += st.st_size
+        if total > max_bytes:
+            entries.sort(key=lambda item: item[0])  # oldest first
+            for _mtime, size, path in entries:
+                if total <= max_bytes:
+                    break
+                try:
+                    os.remove(path)
+                    total -= size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _prune_strip_dir(directory: str, max_bytes: int, max_age_days: int) -> None:
+    try:
+        now = time.time()
+        cutoff = now - max_age_days * 86400
+        dirs = []
+        total = 0
+        for e in os.scandir(directory):
+            if not e.is_dir(follow_symlinks=False):
+                continue
+            dir_size = 0
+            newest = 0.0
+            try:
+                for sub in os.scandir(e.path):
+                    if sub.is_file(follow_symlinks=False):
+                        st = sub.stat(follow_symlinks=False)
+                        dir_size += st.st_size
+                        if st.st_mtime > newest:
+                            newest = st.st_mtime
+            except OSError:
+                continue
+            if newest and newest < cutoff:
+                shutil.rmtree(e.path, ignore_errors=True)
+                continue
+            dirs.append((newest, dir_size, e.path))
+            total += dir_size
+        if total > max_bytes:
+            dirs.sort(key=lambda item: item[0])
+            for _mtime, size, path in dirs:
+                if total <= max_bytes:
+                    break
+                shutil.rmtree(path, ignore_errors=True)
+                total -= size
+    except OSError:
+        pass
+
+
+def _maintenance_startup() -> None:
+    for name in _LEGACY_TEMP_DIRS:
         shutil.rmtree(os.path.join(_TEMP, name), ignore_errors=True)
+    for name in _LEGACY_TEMP_FILES:
+        try:
+            os.remove(os.path.join(_TEMP, name))
+        except OSError:
+            pass
+    _prune_flat_dir(_CACHE_DIR, _MAX_THUMBS_BYTES, max_age_days=60)
+    _prune_flat_dir(_POSTER_DIR, _MAX_POSTERS_BYTES, max_age_days=30)
+    _prune_strip_dir(_SCRUB_DIR, _MAX_SCRUB_BYTES, max_age_days=14)
 
 
-threading.Thread(target=_purge_legacy_caches, daemon=True, name="ThumbPurge").start()
+threading.Thread(target=_maintenance_startup, daemon=True, name="ThumbCacheMaintain").start()

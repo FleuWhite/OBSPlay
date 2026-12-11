@@ -1,6 +1,8 @@
 import copy
 import json
 import os
+import shutil
+import tempfile
 import threading
 from typing import Any, Callable
 
@@ -9,8 +11,6 @@ from core.version import CONFIG_SCHEMA_VERSION
 _DEFAULT_CONFIG = {
     "core": {
         "config_schema_version": CONFIG_SCHEMA_VERSION,
-        "start_with_obs": True,
-        "ipc_port": 4499,
     },
     "notifications": {
         "enabled": True,
@@ -52,6 +52,12 @@ _DEFAULT_CONFIG = {
         # Clean-up suggestions: unstarred clips older than this many days.
         # Never deleted automatically — the gallery only offers a review.
         "cleanup_days": 30,
+    },
+    "audio": {
+        "pinned_mic_input": "",
+        "pinned_mic_id": "",
+        "pinned_mic_name": "",
+        "auto_restore_mic": True,
     },
 }
 
@@ -96,12 +102,21 @@ class Config:
         self._path = os.path.abspath(path)
         self._data: dict = {}
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self._watchers: list[Callable] = []
         self._mtime: float = 0.0
         self.load()
 
-    def load(self) -> None:
+    def load(self) -> bool:
+        """Read the file.  Returns False when it could not be parsed.
+
+        A broken file never replaces settings already in memory: a stray
+        comma from a hand edit would otherwise reset every module to defaults
+        and the next autosave would write those defaults over the file.  On
+        first load the broken file is kept as ``config.json.bad``.
+        """
         save_migration = False
+        ok = True
         with self._lock:
             if os.path.exists(self._path):
                 try:
@@ -111,14 +126,25 @@ class Config:
                         raise ValueError("config root must be an object")
                     loaded, save_migration = _migrate(loaded)
                     self._data = _deep_merge(_DEFAULT_CONFIG, loaded)
-                    self._mtime = os.path.getmtime(self._path)
-                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                except (OSError, ValueError) as exc:
+                    ok = False
                     print(f"[Config] Could not load {self._path}: {exc}")
-                    self._data = _deep_merge(_DEFAULT_CONFIG, {})
+                    if not self._data:
+                        try:
+                            shutil.copy2(self._path, self._path + ".bad")
+                        except OSError:
+                            pass
+                        self._data = _deep_merge(_DEFAULT_CONFIG, {})
+                try:
+                    # Also on failure, so poll() does not retry every 2 s.
+                    self._mtime = os.path.getmtime(self._path)
+                except OSError:
+                    pass
             else:
                 self._data = _deep_merge(_DEFAULT_CONFIG, {})
         if save_migration:
             self.save()
+        return ok
 
     def get(self, section: str, key: str = None, default: Any = None) -> Any:
         with self._lock:
@@ -137,54 +163,73 @@ class Config:
             self._data.setdefault(section, {}).update(values)
 
     def save(self) -> None:
-        """Write the config out and re-baseline the mtime.
+        """Write the config out atomically and re-baseline the mtime.
 
         Re-baselining matters: without it the next poll() would see our own
         write as an external edit and fire every change watcher.
         """
-        with self._lock:
-            data = json.loads(json.dumps(self._data))
-        try:
-            os.makedirs(os.path.dirname(self._path), exist_ok=True)
-            temporary = self._path + ".tmp"
-            with open(temporary, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temporary, self._path)
-            self._mtime = os.path.getmtime(self._path)
-        except OSError as e:
-            print(f"[Config] Failed to save {self._path}: {e}")
+        with self._save_lock:
+            with self._lock:
+                data = copy.deepcopy(self._data)
+            directory = os.path.dirname(self._path) or "."
+            temporary: str | None = None
             try:
-                if os.path.exists(self._path + ".tmp"):
-                    os.remove(self._path + ".tmp")
-            except OSError:
-                pass
+                os.makedirs(directory, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=directory,
+                    prefix=".config_",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    temporary = f.name
+                    json.dump(data, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temporary, self._path)
+                temporary = None
+                with self._lock:
+                    self._mtime = os.path.getmtime(self._path)
+            except OSError as e:
+                print(f"[Config] Failed to save {self._path}: {e}")
+                if temporary:
+                    try:
+                        os.remove(temporary)
+                    except OSError:
+                        pass
 
     def notify_watchers(self) -> None:
         """Run change watchers explicitly, after an in-process edit."""
-        for cb in self._watchers:
+        with self._lock:
+            watchers = list(self._watchers)
+        for cb in watchers:
             try:
                 cb()
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[Config] Watcher error: {exc}")
 
     def on_change(self, callback: Callable) -> None:
-        self._watchers.append(callback)
+        with self._lock:
+            if callback not in self._watchers:
+                self._watchers.append(callback)
+
+    def remove_watcher(self, callback: Callable) -> None:
+        with self._lock:
+            try:
+                self._watchers.remove(callback)
+            except ValueError:
+                pass
 
     def poll(self) -> None:
-        """Call periodically to detect file changes."""
+        """Call periodically to detect external file changes."""
         if not os.path.exists(self._path):
             return
         try:
             mtime = os.path.getmtime(self._path)
         except OSError:
             return
-        if mtime != self._mtime:
-            self._mtime = mtime
-            self.load()
-            for cb in self._watchers:
-                try:
-                    cb()
-                except Exception:
-                    pass
+        with self._lock:
+            changed = mtime != self._mtime
+        if changed and self.load():
+            self.notify_watchers()

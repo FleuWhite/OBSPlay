@@ -15,7 +15,7 @@ import os
 import shutil
 import sys
 
-APP_NAME = "OBSPlay"
+from core.version import APP_NAME
 
 
 def resource_root() -> str:
@@ -77,6 +77,13 @@ def backup_dir() -> str:
 
 def update_dir() -> str:
     path = os.path.join(user_data_dir(), "updates")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def cache_dir(*parts: str) -> str:
+    """Private per-user cache directory under ``%LOCALAPPDATA%\\OBSPlay\\cache``."""
+    path = os.path.join(user_data_dir(), "cache", *parts)
     os.makedirs(path, exist_ok=True)
     return path
 

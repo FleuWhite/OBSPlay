@@ -4,13 +4,14 @@ GalleryPanel, and VideoPlayer. Linked to QuickMenuWidget via callbacks.
 """
 from __future__ import annotations
 
-import ctypes
+from datetime import datetime
 import os
 import threading
-from datetime import datetime
+import time
 
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, pyqtSignal
 
+from core import winapi
 from core.config import Config
 from core.event_bus import EventBus
 from modules.gallery import scanner as _scanner
@@ -18,16 +19,14 @@ from modules.gallery import stars as _stars
 from modules.gallery import thumbnailer as _thumbnailer
 from modules.gallery.panel import GalleryPanel
 from modules.gallery.player import VideoPlayer
+from ui import anim as _anim
 
 
 class _Bridge(QObject):
-    videos_ready      = pyqtSignal(list)
-    compress_progress = pyqtSignal(str, int)   # path, pct
-    compress_done     = pyqtSignal(str, bool)   # out_path, ok
-    trim_progress     = pyqtSignal(str, int)    # path, pct
-    trim_done         = pyqtSignal(str, bool)   # out_path, ok
-    export_start      = pyqtSignal(str, str, float)  # out_path, src_path, duration_s
-    policy_changed    = pyqtSignal()                 # config edited: quota / clean-up days
+    videos_ready   = pyqtSignal(list)
+    thumb_ready    = pyqtSignal(str, object, float)     # path, QImage|None, duration_s
+    export_start   = pyqtSignal(str, str, float)        # out_path, src_path, duration_s
+    config_changed = pyqtSignal()
 
 
 class GalleryModule:
@@ -50,7 +49,11 @@ class GalleryModule:
         # It sits at the front of the gallery so the export reads as "a new clip
         # is being made", not "the source clip is being altered".
         self._pending_export: dict | None = None
+        self._pending_export_scans = 0
         self._panel_paths:    tuple = ()
+        self._recordings_path = ""
+        self._monitor = 0
+        self._config_cb = None
         # Starred clips (%LOCALAPPDATA%\OBSPlay\stars.json), shared with the panel
         self._stars = _stars.StarStore(_stars.default_path())
 
@@ -59,37 +62,41 @@ class GalleryModule:
         if widget is None:
             return
         self._qm_widget = widget
+        self._monitor = int(self._config.get("quick_menu", "monitor", 0) or 0)
+        self._recordings_path = (self._config.get("gallery", "recordings_path", "") or "").strip()
 
         self._panel = GalleryPanel(
-            monitor    = self._config.get("quick_menu", "monitor", 0),
-            on_close   = self._on_panel_closed,
-            on_play    = self._show_player,
-            on_changed = self._on_file_changed,
-            stars      = self._stars,
+            monitor     = self._monitor,
+            on_close    = self._on_panel_closed,
+            on_play     = self._show_player,
+            on_changed  = self._on_file_changed,
+            stars       = self._stars,
             on_compress = self._on_bulk_compress,
         )
-        self._apply_storage_policy()
-        self._player = VideoPlayer()
+        self._apply_config()
+        self._player = VideoPlayer(monitor=self._monitor)
         self._player.preview_changed.connect(self._on_preview_changed)
         self._player.set_compress_callbacks(
-            on_progress = self._on_compress_progress,
-            on_done     = self._on_compress_done,
+            on_progress = self._on_compress_progress_qt,
+            on_done     = self._on_compress_done_qt,
         )
         self._player.set_trim_callback(
-            on_progress = self._on_trim_progress,
-            on_done     = self._on_trim_done,
+            on_progress = self._on_trim_progress_qt,
+            on_done     = self._on_trim_done_qt,
         )
         self._player.set_export_start_callback(self._on_export_start)
         self._player.set_frame_saved_callback(self._on_frame_saved)
+        self._player.set_before_hide_callback(self._restore_overlay_focus)
 
         widget.set_gallery_handlers(
             on_open    = self._show_panel,
             on_play    = self._show_player,
             on_changed = self._on_file_changed,
         )
+        widget.set_star_checker(self._stars.is_starred)
         widget.add_companion(self._panel)
         widget.add_linked_companion(self._player)
-        widget.set_on_show(self._on_overlay_show)
+        widget.add_on_show(self._on_overlay_show)
 
         # Player is a linked companion of the gallery panel too — clicking on
         # the player must not trigger the panel's focus-loss autoclose, and
@@ -99,13 +106,13 @@ class GalleryModule:
         qm_module.set_toggle_override(self._on_hotkey_toggle)
 
         self._bridge.videos_ready.connect(self._on_videos_ready)
+        self._bridge.thumb_ready.connect(self._on_thumb_qt)
         self._bridge.export_start.connect(self._on_export_start_qt)
-        self._bridge.compress_progress.connect(self._on_compress_progress_qt)
-        self._bridge.compress_done.connect(self._on_compress_done_qt)
-        self._bridge.trim_progress.connect(self._on_trim_progress_qt)
-        self._bridge.trim_done.connect(self._on_trim_done_qt)
-        self._bridge.policy_changed.connect(self._apply_storage_policy)
-        self._config.on_change(self._bridge.policy_changed.emit)
+        self._bridge.config_changed.connect(self._apply_config)
+        # One stored callable: every `signal.emit` access is a new bound
+        # object, so remove_watcher could never find the one registered.
+        self._config_cb = self._bridge.config_changed.emit
+        self._config.on_change(self._config_cb)
 
         for ev in ("obs.recording_stopped", "obs.replay_buffer_saved",
                    "obs.file_organized", "obs.connected"):
@@ -121,11 +128,20 @@ class GalleryModule:
         self._schedule_scan()
 
     def stop(self) -> None:
-        if self._player:
-            self._player.shutdown()
+        if self._config_cb is not None:
+            self._config.remove_watcher(self._config_cb)
+            self._config_cb = None
         for ev, h in self._subs:
             self._bus.unsubscribe(ev, h)
         self._subs.clear()
+        if self._player is not None:
+            self._player.shutdown()
+            self._player.deleteLater()
+            self._player = None
+        if self._panel is not None:
+            self._panel.shutdown()
+            self._panel.deleteLater()
+            self._panel = None
 
     def refresh(self) -> None:
         """Rescan the recordings folder. Safe to call from any thread."""
@@ -136,12 +152,23 @@ class GalleryModule:
     def _on_file_organized(self, path: str = "", src: str = "", **_) -> None:
         if src and path:
             self._stars.rename(src, path)
+            _thumbnailer.invalidate(src)
 
-    def _apply_storage_policy(self) -> None:
-        if self._panel is None:
-            return
+    def _apply_config(self) -> None:
         cfg = self._config.get("gallery") or {}
-        self._panel.set_storage_policy(cfg.get("quota_gb", 0), cfg.get("cleanup_days", 30))
+        if self._panel is not None:
+            self._panel.set_storage_policy(cfg.get("quota_gb", 0), cfg.get("cleanup_days", 30))
+        monitor = int(self._config.get("quick_menu", "monitor", 0) or 0)
+        if monitor != self._monitor:
+            self._monitor = monitor
+            if self._panel is not None:
+                self._panel.set_monitor(monitor)
+            if self._player is not None:
+                self._player.set_monitor(monitor)
+        rec_path = (cfg.get("recordings_path", "") or "").strip()
+        if rec_path != self._recordings_path:
+            self._recordings_path = rec_path
+            self._schedule_scan()
 
     def _on_bulk_compress(self, video: dict) -> None:
         """Gallery bulk Compress: one Balanced job per clip, through the same
@@ -194,6 +221,7 @@ class GalleryModule:
             "kind":         "video",
             "pending":      True,
         }
+        self._pending_export_scans = 0
         self._compress_path = out_path
         self._compress_pct  = 0
         self._push_videos()
@@ -237,27 +265,7 @@ class GalleryModule:
         if self._panel and self._panel.isVisible():
             self._panel.set_compress(path, pct)
         if self._qm_widget:
-            strip = getattr(self._qm_widget, "_gallery_strip", None)
-            if strip:
-                strip.set_compress(path, pct)
-
-    # ── Compress callbacks (called from Qt main thread via _apply_progress/_apply_done) ──
-
-    def _on_compress_progress(self, path: str, pct: int) -> None:
-        """Called from Qt main thread by _EditPanel._apply_progress."""
-        self._bridge.compress_progress.emit(path, pct)
-
-    def _on_compress_done(self, out_path: str, ok: bool) -> None:
-        """Called from Qt main thread by _EditPanel._apply_done."""
-        self._bridge.compress_done.emit(out_path, ok)
-
-    def _on_trim_progress(self, path: str, pct: int) -> None:
-        """Called from Qt main thread by _EditPanel._apply_trim_progress."""
-        self._bridge.trim_progress.emit(path, pct)
-
-    def _on_trim_done(self, out_path: str, ok: bool) -> None:
-        """Called from Qt main thread by _EditPanel._apply_trim_done."""
-        self._bridge.trim_done.emit(out_path, ok)
+            self._qm_widget._gallery_strip.set_compress(path, pct)
 
     def _on_export_progress_qt(self, path: str, pct: int) -> None:
         self._compress_path = path
@@ -269,14 +277,19 @@ class GalleryModule:
             # Keep the placeholder (now at 100%) until the rescan turns up the
             # finished file, so the tile never blinks out of the gallery.
             self._compress_pct = 100
+            self._pending_export_scans = 0
             self._apply_compress_to_views(self._compress_path, 100)
             self._schedule_scan()
         else:
-            self._pending_export = None
-            self._compress_path  = None
-            self._compress_pct   = -1
-            self._apply_compress_to_views(None, 0)
+            self._clear_pending_export()
             self._push_videos()
+
+    def _clear_pending_export(self) -> None:
+        self._pending_export = None
+        self._pending_export_scans = 0
+        self._compress_path = None
+        self._compress_pct = -1
+        self._apply_compress_to_views(None, 0)
 
     def _on_compress_progress_qt(self, path: str, pct: int) -> None:
         self._on_export_progress_qt(path, pct)
@@ -321,20 +334,19 @@ class GalleryModule:
                 self._stars.prune_missing(directory, (v["path"] for v in videos))
 
             for v in videos:
-                px = _thumbnailer.get_sync(v["path"])
-                if px:
-                    v["pixmap"] = px
-
-            with self._lock:
-                self._videos = videos
+                # Decode QImage off-thread; converted to QPixmap on the Qt main
+                # thread in _on_videos_ready (QPixmap is not thread-safe in Qt6).
+                img = _thumbnailer.get_sync_image(v["path"])
+                if img is not None:
+                    v["_image"] = img
 
             self._bridge.videos_ready.emit(list(videos))
 
             for v in videos:
                 # Stills have no duration by nature — asking for one on every
                 # scan would re-request every screenshot forever.
-                if v["pixmap"] is None or (v.get("kind", "video") == "video"
-                                           and v["duration_s"] == 0.0):
+                if "_image" not in v or (v.get("kind", "video") == "video"
+                                         and v["duration_s"] == 0.0):
                     _thumbnailer.request(v["path"], self._on_thumb)
         finally:
             with self._lock:
@@ -342,40 +354,72 @@ class GalleryModule:
                 requeue = self._scan_queued
                 self._scan_queued  = False
             if requeue:
-                import time as _time
-                _time.sleep(0.5)
+                time.sleep(0.5)
                 self._schedule_scan()
 
-    def _on_thumb(self, path: str, pixmap, duration_s: float) -> None:
+    def _on_thumb(self, path: str, image, duration_s: float) -> None:
+        """Called from thumbnailer worker thread — marshal to Qt main thread."""
+        self._bridge.thumb_ready.emit(path, image, float(duration_s))
+
+    def _on_thumb_qt(self, path: str, image, duration_s: float) -> None:
+        px = _thumbnailer.to_pixmap(image)
+        changed = False
         with self._lock:
-            for v in self._videos:
+            updated = list(self._videos)
+            for idx, v in enumerate(updated):
                 if v["path"] == path:
-                    if pixmap is not None:
-                        v["pixmap"] = pixmap
+                    nv = dict(v)
+                    if px is not None:
+                        nv["pixmap"] = px
                     if duration_s > 0:
-                        v["duration_s"]   = duration_s
-                        v["duration_str"] = _thumbnailer.fmt_duration(duration_s)
+                        nv["duration_s"]   = duration_s
+                        nv["duration_str"] = _thumbnailer.fmt_duration(duration_s)
+                    updated[idx] = nv
+                    changed = True
                     break
-            copy = list(self._videos)
-        self._bridge.videos_ready.emit(copy)
+            if changed:
+                self._videos = updated
+        if changed:
+            self._push_videos()
 
     def _on_videos_ready(self, videos: list[dict]) -> None:
-        self._resolve_pending_export(videos)
+        # Convert off-thread QImages to QPixmaps strictly on the Qt GUI thread,
+        # preserving already-converted QPixmaps for paths whose cache missed.
+        with self._lock:
+            existing_px = {
+                v["path"]: v["pixmap"]
+                for v in self._videos
+                if v.get("pixmap") is not None
+            }
+        converted: list[dict] = []
+        for v in videos:
+            nv = dict(v)
+            img = nv.pop("_image", None)
+            if img is not None:
+                nv["pixmap"] = _thumbnailer.to_pixmap(img)
+            elif nv.get("pixmap") is None and nv["path"] in existing_px:
+                nv["pixmap"] = existing_px[nv["path"]]
+            converted.append(nv)
+        with self._lock:
+            self._videos = converted
+        self._resolve_pending_export(converted)
         self._push_videos()
-        self._retry_pending_play(videos)
+        self._retry_pending_play(converted)
 
     def _resolve_pending_export(self, videos: list[dict]) -> None:
-        """Retire the placeholder once the finished file lands in a scan."""
+        """Retire the placeholder once the finished file lands in a scan (or if
+        the file was written outside the scanned root / deleted)."""
         if self._pending_export is None or self._compress_pct < 100:
             return
-        out = os.path.normcase(os.path.normpath(self._pending_export["path"]))
+        raw_out = self._pending_export["path"]
+        out = os.path.normcase(os.path.normpath(raw_out))
         for v in videos:
             if os.path.normcase(os.path.normpath(v.get("path", ""))) == out:
-                self._pending_export = None
-                self._compress_path  = None
-                self._compress_pct   = -1
-                self._apply_compress_to_views(None, 0)
+                self._clear_pending_export()
                 return
+        self._pending_export_scans += 1
+        if not os.path.exists(raw_out) or self._pending_export_scans >= 2:
+            self._clear_pending_export()
 
     def _on_hotkey_toggle(self) -> None:
         if self._player and self._player.isVisible():
@@ -383,9 +427,9 @@ class GalleryModule:
             # down with it.  Fall back to closing the player alone if neither
             # overlay is on screen.
             if self._panel and self._panel.isVisible():
-                self._panel.close_silent(force=True)
+                self._panel.close_silent()
             elif self._qm_widget:
-                self._qm_widget.hide_menu(force=True)
+                self._qm_widget.hide_menu()
             else:
                 self._player.close_player(force=True)
         elif self._panel and self._panel.isVisible():
@@ -402,16 +446,17 @@ class GalleryModule:
             self._panel.set_videos(vids)
             if self._compress_path:
                 self._panel.set_compress(self._compress_path, self._compress_pct)
-            QTimer.singleShot(50, self._panel.show_panel)
+            panel = self._panel
+            _anim.later(50, panel, panel.show_panel)
 
     def _on_overlay_show(self) -> None:
         vids = self._display_videos()
         if vids and self._qm_widget:
             self._qm_widget.update_gallery_videos(vids)
             if self._compress_path:
-                strip = getattr(self._qm_widget, "_gallery_strip", None)
-                if strip:
-                    strip.set_compress(self._compress_path, self._compress_pct)
+                self._qm_widget._gallery_strip.set_compress(
+                    self._compress_path, self._compress_pct,
+                )
 
     def _on_panel_closed(self) -> None:
         if self._qm_widget:
@@ -433,18 +478,21 @@ class GalleryModule:
         # Stars follow the file (a no-op if the panel already did it).
         if action == "deleted":
             self._stars.forget(path)
+            _thumbnailer.invalidate(path)
         elif action in ("renamed", "moved") and new_path:
             self._stars.rename(path, new_path)
+            _thumbnailer.invalidate(path)
 
         with self._lock:
             if action == "deleted":
                 self._videos = [v for v in self._videos if v.get("path") != path]
             elif action in ("renamed", "moved") and new_path:
-                for v in self._videos:
+                updated = list(self._videos)
+                for idx, v in enumerate(updated):
                     if v.get("path") == path:
-                        v["path"]     = new_path
-                        v["filename"] = os.path.basename(new_path)
+                        updated[idx] = dict(v, path=new_path, filename=os.path.basename(new_path))
                         break
+                self._videos = updated
         if action != "moved":
             # A bulk move reports file by file and the panel has already
             # patched itself; one rescan settles everything (game, root).
@@ -458,6 +506,18 @@ class GalleryModule:
         if self._qm_widget:
             self._qm_widget._gallery_strip.set_preview_path(path or None)
 
+    def _restore_overlay_focus(self) -> None:
+        """Return foreground and keyboard focus to whichever overlay remains
+        open behind the player (gallery panel or side quick menu), so it
+        neither autocloses nor misses a follow-up Esc press."""
+        for win in (self._panel, self._qm_widget):
+            if (win is not None and win.isVisible()
+                    and getattr(win, "_visible_target", False)):
+                win.raise_()
+                win.activateWindow()
+                win.setFocus()
+                return
+
     def _show_player(self, video: dict) -> None:
         if not self._player:
             return
@@ -466,12 +526,15 @@ class GalleryModule:
         path = video.get("path", "")
         if video.get("kind", "video") == "image":
             # A saved frame has nothing to play — hand it to the system viewer.
-            if path and os.path.exists(path):
-                try:
-                    ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)
-                except Exception:
-                    pass
-                os.startfile(path)
+            if path and not os.path.islink(path):
+                real = os.path.realpath(path)
+                ext = os.path.splitext(real)[1].lower()
+                if os.path.isfile(real) and ext in _thumbnailer.IMAGE_EXTS:
+                    winapi.allow_set_foreground()
+                    try:
+                        os.startfile(real)
+                    except OSError as exc:
+                        print(f"[Gallery] Could not open image '{real}': {exc}")
             return
         if path and not os.path.exists(path):
             # SmartFolders may have moved the file — find updated path in current list

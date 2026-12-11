@@ -74,11 +74,10 @@ def _make_drag_pixmap(video: dict) -> QPixmap:
         sy = (scaled.height() - _CARD_H) // 2
         p.drawPixmap(int(_SHADOW - sx), int(_SHADOW - sy), scaled)
 
-    # Bottom gradient strip for filename legibility (still clipped).
+    # Bottom strip for filename legibility (still clipped).
     grad_h = 38
     grad_rect = QRectF(_SHADOW, _SHADOW + _CARD_H - grad_h,
                        _CARD_W, grad_h)
-    p.fillRect(grad_rect, QColor(0, 0, 0, 0))
     p.setBrush(QBrush(QColor(0, 0, 0, 170)))
     p.drawRect(grad_rect)
     p.restore()

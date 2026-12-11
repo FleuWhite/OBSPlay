@@ -15,10 +15,31 @@ _KEEP_SNAPSHOTS = 5
 
 
 def _safe_relative(path: str, root: str) -> str:
-    relative = os.path.relpath(os.path.abspath(path), os.path.abspath(root))
-    if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+    real_root = os.path.realpath(root)
+    real_path = os.path.realpath(path)
+    try:
+        common = os.path.commonpath([real_root, real_path])
+    except ValueError as exc:
+        raise RuntimeError(f"OBS backup target escaped its configuration root: {path}") from exc
+    if os.path.normcase(common) != os.path.normcase(real_root):
+        raise RuntimeError(f"OBS backup target escaped its configuration root: {path}")
+    if os.path.normcase(real_path) == os.path.normcase(real_root):
+        raise RuntimeError(f"OBS backup target cannot be the configuration root itself: {path}")
+    relative = os.path.relpath(real_path, real_root)
+    if relative in ("", os.curdir, os.pardir) or relative.startswith(os.pardir + os.sep):
         raise RuntimeError(f"OBS backup target escaped its configuration root: {path}")
     return relative
+
+
+def _validate_manifest_relative(relative: str) -> str:
+    if not relative or relative in (os.curdir, os.pardir):
+        raise RuntimeError("Invalid path in OBS backup manifest")
+    if os.path.isabs(relative) or os.path.splitdrive(relative)[0]:
+        raise RuntimeError("Invalid path in OBS backup manifest")
+    norm = os.path.normpath(relative)
+    if norm in ("", os.curdir, os.pardir) or norm.startswith(os.pardir + os.sep):
+        raise RuntimeError("Invalid path in OBS backup manifest")
+    return norm
 
 
 def _remove_target(path: str) -> None:
@@ -51,22 +72,26 @@ class ObsSnapshot:
                 "OBS configuration location changed since this backup was created"
             )
 
+        payload_root = os.path.join(self.directory, "payload")
         for item in manifest.get("items", []):
-            relative = str(item.get("relative", ""))
-            if not relative or os.path.isabs(relative):
-                raise RuntimeError("Invalid path in OBS backup manifest")
+            relative = _validate_manifest_relative(str(item.get("relative", "")))
             target = os.path.abspath(os.path.join(config_root, relative))
             _safe_relative(target, config_root)
+            if os.path.islink(target):
+                raise RuntimeError(f"Refusing to restore over symbolic link: {target}")
             _remove_target(target)
 
             if not item.get("existed"):
                 continue
-            source = os.path.join(self.directory, "payload", relative)
+            source = os.path.abspath(os.path.join(payload_root, relative))
+            _safe_relative(source, payload_root)
+            if os.path.islink(source):
+                raise RuntimeError(f"Refusing to restore symbolic link from backup: {source}")
             os.makedirs(os.path.dirname(target), exist_ok=True)
             if item.get("kind") == "directory":
-                shutil.copytree(source, target)
+                shutil.copytree(source, target, symlinks=True)
             else:
-                shutil.copy2(source, target)
+                shutil.copy2(source, target, follow_symlinks=False)
 
 
 def _targets(config_root: str) -> list[str]:
@@ -111,9 +136,9 @@ def create_snapshot() -> ObsSnapshot:
             copied = os.path.join(payload, relative)
             os.makedirs(os.path.dirname(copied), exist_ok=True)
             if kind == "directory":
-                shutil.copytree(target, copied)
+                shutil.copytree(target, copied, symlinks=True)
             else:
-                shutil.copy2(target, copied)
+                shutil.copy2(target, copied, follow_symlinks=False)
 
         manifest = {
             "created_at": datetime.now(timezone.utc).isoformat(),

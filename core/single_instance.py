@@ -9,11 +9,21 @@ killed.
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 
 _ERROR_ALREADY_EXISTS = 183
 
-# Global\ makes the guard span terminal-server sessions too.
-_MUTEX_NAME = "Global\\OBSPlay_SingleInstance_Mutex"
+# Local\ scopes single-instance enforcement to the current Windows user session
+# so another user on a shared host cannot squat on the mutex or block upgrades.
+_MUTEX_NAME = "Local\\OBSPlay_SingleInstance_Mutex"
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.argtypes = [
+    ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR,
+]
+_kernel32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+_kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+_kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
 
 _handle = None
 
@@ -28,12 +38,12 @@ def acquire() -> bool:
     if _handle is not None:
         return True
 
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.CreateMutexW(None, False, _MUTEX_NAME)
+    handle = _kernel32.CreateMutexW(None, False, _MUTEX_NAME)
+    err = ctypes.get_last_error()
     if not handle:
         return True   # cannot tell — better to run than to refuse to start
-    if kernel32.GetLastError() == _ERROR_ALREADY_EXISTS:
-        kernel32.CloseHandle(handle)
+    if err == _ERROR_ALREADY_EXISTS:
+        _kernel32.CloseHandle(handle)
         return False
 
     _handle = handle

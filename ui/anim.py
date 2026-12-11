@@ -23,11 +23,16 @@ from PyQt6.QtWidgets import QApplication
 
 _MIN_MS, _MAX_MS = 4, 17          # 240 Hz … 60 Hz
 _frame_ms: int | None = None
+_screen_hooked = False
+
+
+def _on_screen_added(*_args) -> None:
+    _reset()
 
 
 def frame_ms() -> int:
     """Duration of one frame on the fastest connected screen."""
-    global _frame_ms
+    global _frame_ms, _screen_hooked
     if _frame_ms is None:
         hz = 60.0
         app = QApplication.instance()
@@ -35,11 +40,14 @@ def frame_ms() -> int:
             rates = [s.refreshRate() for s in QApplication.screens() if s.refreshRate() > 1]
             if rates:
                 hz = max(rates)
-            # a monitor plugged in later may be faster
-            try:
-                app.screenAdded.connect(lambda *_: _reset())
-            except Exception:
-                pass
+            # Connect at most once; reconnecting inside _reset() would grow
+            # listeners exponentially across display hotplug/wake cycles.
+            if not _screen_hooked:
+                try:
+                    app.screenAdded.connect(_on_screen_added)
+                    _screen_hooked = True
+                except Exception:
+                    pass
         _frame_ms = max(_MIN_MS, min(_MAX_MS, int(1000.0 / hz)))
     return _frame_ms
 
@@ -49,6 +57,21 @@ def _reset() -> None:
     _frame_ms = None
     if _clock is not None:
         _clock.timer.setInterval(frame_ms())
+
+
+def later(ms: int, owner: QObject, fn: Callable[[], None]) -> None:
+    """``QTimer.singleShot`` that is skipped if ``owner`` is deleted first.
+
+    PyQt6 has no ``singleShot(msec, context, slot)`` overload, so a delayed
+    call into a widget that may be torn down meanwhile goes through here.
+    GUI thread only, like ``QTimer.singleShot`` itself.
+    """
+    from PyQt6 import sip
+
+    def _run() -> None:
+        if not sip.isdeleted(owner):
+            fn()
+    QTimer.singleShot(ms, _run)
 
 
 def precise_timer(parent: QObject | None = None) -> QTimer:
@@ -88,7 +111,10 @@ class Tween:
         if k >= 1.0:
             self.alive = False
             if self.on_done:
-                self.on_done()
+                try:
+                    self.on_done()
+                except RuntimeError:
+                    pass              # target widget was deleted before completion
             return False
         return True
 
@@ -206,13 +232,19 @@ def rise(widgets: list, dy: int = 14, ms: int = 480, stagger: int = 60,
         done_flags[i] = True
         w, _eff, base = items[i]
         if not sip.isdeleted(w):
-            w.move(base)
-            w.setGraphicsEffect(None)
+            try:
+                w.move(base)
+                w.setGraphicsEffect(None)
+            except RuntimeError:
+                pass
 
     def step(p: float) -> None:
         t = p * total
         for i, (w, eff, base) in enumerate(items):
-            if done_flags[i] or sip.isdeleted(w):
+            if done_flags[i]:
+                continue
+            if sip.isdeleted(w):
+                done_flags[i] = True
                 continue
             k = (t - delay - stagger * i) / ms
             if k <= 0:
@@ -221,8 +253,15 @@ def rise(widgets: list, dy: int = 14, ms: int = 480, stagger: int = 60,
                 finish(i)
                 continue
             e = curve.valueForProgress(k)
-            eff.setOpacity(e)
-            w.move(round(base.x() + dx * (1 - e)), round(base.y() + dy * (1 - e)))
+            if not sip.isdeleted(eff):
+                try:
+                    eff.setOpacity(e)
+                except RuntimeError:
+                    pass
+            try:
+                w.move(round(base.x() + dx * (1 - e)), round(base.y() + dy * (1 - e)))
+            except RuntimeError:
+                done_flags[i] = True
 
     def all_done() -> None:
         for i in range(len(items)):

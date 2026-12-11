@@ -1,14 +1,15 @@
 """
 GalleryPanel — full-height side panel.
 Videos grouped by month when sorted by date, flat list for every other sort.
-Folder filter + sort order via dropdowns. Grid wraps into rows automatically.
+Search, folder filter chips, and segmented sort control. Grid wraps automatically.
 """
 from __future__ import annotations
 
 import ctypes
+import html
 import math
 import os
-import subprocess
+import threading
 import time
 from typing import Callable
 
@@ -24,12 +25,10 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QSizePolicy,
-    QApplication, QComboBox, QFileDialog, QGraphicsEffect, QGraphicsOpacityEffect,
+    QApplication, QFileDialog, QGraphicsEffect, QGraphicsOpacityEffect,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QScrollArea,
     QVBoxLayout, QWidget,
 )
-
-import threading
 
 from core import fileops
 from modules.gallery import scanner as _scanner
@@ -40,7 +39,6 @@ from ui import anim, glyphs, tokens as T, zoom
 from ui.backdrop import Backdrop as _Backdrop
 
 _BG      = QColor(T.SIDEBAR)
-_C_SEP   = QColor(255, 255, 255, 18)
 _F       = "font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;"
 _WIDTH   = 580
 _ANIM_MS = 300
@@ -84,16 +82,7 @@ _SWEEP_W     = 0.20
 
 # Chip value of the "Starred" filter — not a folder name a game could have.
 _STARRED = "<starred>"   # < > cannot appear in a Windows folder name
-_COMPRESS_PRESET = "balanced"
 _RING_WARN = 0.75             # storage ring turns amber from 75 % of the quota
-
-_GWL_EXSTYLE       = -20
-_WS_EX_LAYERED     = 0x00080000
-_WS_EX_TOOLWINDOW  = 0x00000080
-_WS_EX_NOACTIVATE  = 0x08000000
-_WS_EX_TRANSPARENT = 0x00000020
-
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _SORT_MODES = (
     ("Newest",   "date"),
@@ -113,9 +102,8 @@ _FOF_NOERRORUI      = 0x0400
 
 
 class _SHFILEOPSTRUCTW(ctypes.Structure):
-    # Natural alignment (56 bytes on x64). Forcing _pack_ = 1 shrinks it to 50
-    # and SHFileOperationW then reads pFrom off a garbage offset — an access
-    # violation, verified on this machine.
+    # Natural alignment (56 bytes on x64).  _pack_ = 1 would shrink it to 50
+    # and SHFileOperationW would read pFrom from the wrong offset.
     _fields_ = [
         ("hwnd",                  ctypes.c_void_p),
         ("wFunc",                 ctypes.c_uint),
@@ -126,6 +114,11 @@ class _SHFILEOPSTRUCTW(ctypes.Structure):
         ("hNameMappings",         ctypes.c_void_p),
         ("lpszProgressTitle",     ctypes.c_wchar_p),
     ]
+
+
+_shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+_shell32.SHFileOperationW.argtypes = [ctypes.POINTER(_SHFILEOPSTRUCTW)]
+_shell32.SHFileOperationW.restype = ctypes.c_int
 
 
 def move_to_trash(path: str) -> tuple[bool, str]:
@@ -148,7 +141,7 @@ def move_to_trash(path: str) -> tuple[bool, str]:
     op.fFlags = (_FOF_ALLOWUNDO | _FOF_NOCONFIRMATION
                  | _FOF_SILENT | _FOF_NOERRORUI)
     try:
-        rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        rc = _shell32.SHFileOperationW(ctypes.byref(op))
     except Exception as exc:
         return False, str(exc)
     if rc != 0:
@@ -208,32 +201,15 @@ def rename_file(path: str, new_stem: str) -> tuple[bool, str, str]:
     return True, target, ""
 
 
-def _show_in_folder(path: str) -> None:
-    # The overlay owns the foreground right now; explorer.exe can only raise
-    # itself above it if we hand the privilege over first.
-    try:
-        ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)
-    except Exception:
-        pass
-    try:
-        if os.path.exists(path):
-            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)],
-                             creationflags=_NO_WINDOW)
-        else:
-            folder = os.path.dirname(path)
-            if os.path.isdir(folder):
-                os.startfile(folder)
-    except Exception:
-        pass
-
-
 # ───────────────────────── autoclose suspension ─────────────────────────────
 
-def _suspend_autoclose(widget: QWidget, on: bool) -> None:
+def _suspend_autoclose(widget: QWidget | None, on: bool) -> None:
     """Freeze the host overlay's focus-loss autoclose while a menu or sheet
     is up — same escape hatch the drag code uses."""
-    host = widget.window() if widget is not None else None
-    if host is None:
+    if widget is None or sip.isdeleted(widget):
+        return
+    host = widget.window()
+    if host is None or sip.isdeleted(host):
         return
     setter = (getattr(host, "set_modal_active", None)
               or getattr(host, "set_drag_active", None))
@@ -245,6 +221,27 @@ def _suspend_autoclose(widget: QWidget, on: bool) -> None:
 
 
 # ──────────────────────────────── painting ──────────────────────────────────
+
+def _draw_compress_arc(p: QPainter, w: int, h: int, pct: int,
+                       radius: float = 10) -> None:
+    """Shared export/compress progress ring overlay (strip thumbs + panel tiles)."""
+    cx, cy, r = w / 2, h / 2, 15.0
+    p.setBrush(QBrush(QColor(12, 14, 17, 205)))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawRoundedRect(QRectF(0, 0, w, h), radius, radius)
+    ring = QRectF(cx - r - 18, cy - r, r * 2, r * 2)
+    p.setPen(QPen(T.white(26), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(ring)
+    if pct > 0:
+        p.setPen(QPen(T.qc(T.LIME), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(ring, 90 * 16, -int(pct / 100 * 360 * 16))
+    p.setFont(T.font(12, QFont.Weight.Medium, mono=True))
+    p.setPen(T.qc(T.LIME))
+    label = f"{pct}%" if pct >= 0 else "…"
+    p.drawText(QRectF(ring.right() + 8, 0, w - ring.right() - 8, h),
+               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+
 
 def _draw_image_glyph(p: QPainter, rect: QRectF, alpha: int = 225,
                       width: float = 1.2) -> None:
@@ -402,6 +399,7 @@ class _ModalSheet(QWidget):
         lay.setSpacing(10)
 
         t = QLabel(title)
+        t.setTextFormat(Qt.TextFormat.PlainText)
         t.setStyleSheet(
             f"color: rgba(255,255,255,225); font-size: 14px; font-weight: 600; "
             f"background: transparent; {_F}")
@@ -409,6 +407,7 @@ class _ModalSheet(QWidget):
 
         if message:
             m = QLabel(message)
+            m.setTextFormat(Qt.TextFormat.PlainText)
             m.setWordWrap(True)
             m.setStyleSheet(
                 f"color: rgba(255,255,255,140); font-size: 12px; "
@@ -433,6 +432,7 @@ class _ModalSheet(QWidget):
             lay.addWidget(self._edit)
 
         self._err = QLabel("")
+        self._err.setTextFormat(Qt.TextFormat.PlainText)
         self._err.setWordWrap(True)
         self._err.setVisible(False)
         self._err.setStyleSheet(
@@ -553,9 +553,11 @@ class _ModalSheet(QWidget):
         self.hide()
         if self._suspended:
             self._suspended = False
+            host = self._host
             # Let the deactivate event that a closing popup may queue drain
             # first, otherwise the panel autocloses right behind the sheet.
-            QTimer.singleShot(180, lambda: _suspend_autoclose(self._host, False))
+            if host is not None and not sip.isdeleted(host):
+                anim.later(180, host, lambda h=host: _suspend_autoclose(h, False))
         self.deleteLater()
 
     def eventFilter(self, obj, event):
@@ -650,7 +652,8 @@ _MENU_QSS = f"""
 
 
 def confirm_delete(widget: QWidget, video: dict,
-                   on_changed: Callable | None = None) -> None:
+                   on_changed: Callable | None = None,
+                   on_done: Callable | None = None) -> None:
     """Ask, then recycle-bin the file. Runs entirely inside the host window."""
     path  = video.get("path", "") or ""
     fname = video.get("filename") or os.path.basename(path)
@@ -668,6 +671,8 @@ def confirm_delete(widget: QWidget, video: dict,
             return f"Could not delete: {err}"
         if on_changed:
             on_changed("deleted", video, None)
+        if on_done:
+            on_done()
         return None
 
     sheet = _ModalSheet(
@@ -695,9 +700,7 @@ def confirm_delete_many(widget: QWidget, videos: list[dict],
         return None
     custom = title is not None or message is not None or ok_text is not None
     if len(videos) == 1 and not custom:
-        confirm_delete(widget, videos[0], on_changed)
-        if on_done:
-            on_done()
+        confirm_delete(widget, videos[0], on_changed, on_done=on_done)
         return None
     names = [v.get("filename") or os.path.basename(v.get("path", "")) for v in videos]
     listed = "\n".join(names[:3]) + (f"\n…and {len(names) - 3} more" if len(names) > 3 else "")
@@ -743,6 +746,10 @@ def prompt_rename(widget: QWidget, video: dict,
     stem, ext = os.path.splitext(os.path.basename(path))
 
     def _accept(text):
+        if on_changed:
+            err = on_changed("releasing", video, None)
+            if err:
+                return f"Could not rename: {err}"
         ok, new_path, err = rename_file(path, text or "")
         if not ok:
             return err
@@ -775,6 +782,7 @@ def show_tile_context_menu(widget: QWidget, video: dict, global_pos: QPoint,
     path   = video.get("path", "") or ""
     exists = bool(path) and os.path.exists(path)
 
+    host = widget.window() if widget is not None else None
     menu = QMenu(widget)
     menu.setStyleSheet(_MENU_QSS)
     try:
@@ -795,18 +803,20 @@ def show_tile_context_menu(widget: QWidget, video: dict, global_pos: QPoint,
     a_show.setEnabled(bool(path))
     a_copy.setEnabled(bool(path))
 
-    _suspend_autoclose(widget, True)
+    _suspend_autoclose(host, True)
     try:
         chosen = menu.exec(global_pos)
     finally:
-        QTimer.singleShot(180, lambda: _suspend_autoclose(widget, False))
+        menu.deleteLater()
+        if host is not None and not sip.isdeleted(host):
+            anim.later(180, host, lambda h=host: _suspend_autoclose(h, False))
 
     if chosen is None:
         return
     if chosen is a_open and on_open:
         on_open(video)
     elif chosen is a_show:
-        _show_in_folder(path)
+        fileops.show_in_folder(path)
     elif chosen is a_copy:
         cb = QApplication.clipboard()
         if cb:
@@ -996,12 +1006,9 @@ class _ThumbCard(QWidget):
             return
         if self._request_path == path:
             return                      # already in flight
-        fn = getattr(_thumbnailer, "request_scrub_frames", None)
-        if not callable(fn):
-            return                      # thumbnailer without scrub support yet
         self._request_path = path
         try:
-            fn(path, _SCRUB_COUNT, self._deliver_frames)
+            _thumbnailer.request_scrub_frames(path, _SCRUB_COUNT, self._deliver_frames)
         except Exception:
             self._request_path = ""
 
@@ -1015,14 +1022,18 @@ class _ThumbCard(QWidget):
     def _on_frames(self, path: str, frames) -> None:
         if self._request_path == path:
             self._request_path = ""
-        good = [f for f in (frames or [])
-                if isinstance(f, QPixmap) and not f.isNull()]
-        if not good or path != (self._video or {}).get("path", ""):
+        if not self._hovered or path != (self._video or {}).get("path", ""):
+            return
+        good = []
+        for f in (frames or []):
+            px = _thumbnailer.to_pixmap(f)
+            if px is not None:
+                good.append(px)
+        if not good:
             return
         self._frames = good
         self._frames_path = path
-        if self._hovered:
-            self._begin_scrub()
+        self._begin_scrub()
 
     def _begin_scrub(self) -> None:
         self._frame_i = 0
@@ -1038,10 +1049,16 @@ class _ThumbCard(QWidget):
         self._invalidate_scaled()
         self.update()
 
-    def _end_preview(self) -> None:
+    def _end_preview(self, clear_frames: bool = True) -> None:
         self._hover_timer.stop()
         if self._scrub_timer.isActive():
             self._scrub_timer.stop()
+            self._invalidate_scaled()
+        if clear_frames and self._frames:
+            # Release scrub QPixmaps once unhovered/hidden; they stay fast on
+            # disk so re-hovering reloads without re-running ffmpeg.
+            self._frames.clear()
+            self._frames_path = ""
             self._invalidate_scaled()
 
     def _preview_frame(self) -> QPixmap | None:
@@ -1287,7 +1304,6 @@ class _ThumbCard(QWidget):
 
         # Compress progress arc overlay
         if self._compressing:
-            from modules.quick_menu.menu import _draw_compress_arc
             _draw_compress_arc(p, tw, th, self._compress_pct, _THUMB_R)
             p.setPen(QPen(T.qc(T.LIME, 90), 1, Qt.PenStyle.DashLine))
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -1454,20 +1470,24 @@ class _TileGroup(QWidget):
             c.update()
 
 
-# Kept for anything still importing the old name.
-_MonthGroup = _TileGroup
-
-
 class _GlyphButton(QPushButton):
-    """44 px icon-only header button."""
+    """Icon-only rounded hover button (header back/close and bulk-bar clear)."""
 
-    def __init__(self, glyph: str, label: str) -> None:
+    def __init__(self, glyph: str, label: str, size: int = 44, radius: int = 12,
+                 glyph_px: int = 18, hover_alpha: int = 22,
+                 obj_name: str = "") -> None:
         super().__init__()
         self._glyph = glyph
-        self.setFixedSize(44, 44)
+        self._radius = radius
+        self._glyph_px = glyph_px
+        self._hover_alpha = hover_alpha
+        if obj_name:
+            self.setObjectName(obj_name)
+        self.setFixedSize(size, size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(label)
-        self.setToolTip(label)
+        if not obj_name:
+            self.setToolTip(label)
         self.setFlat(True)
 
     def paintEvent(self, _) -> None:
@@ -1476,33 +1496,10 @@ class _GlyphButton(QPushButton):
         hot = self.underMouse()
         if hot:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(T.white(34 if self.isDown() else 22))
-            p.drawRoundedRect(QRectF(self.rect()), 12, 12)
-        glyphs.draw(p, self._glyph, QRectF(13, 13, 18, 18),
-                    T.qc(T.TEXT if hot else T.TEXT_DIM), 2.0)
-        p.end()
-
-
-class _BarIcon(QPushButton):
-    """38 px icon-only button of the bulk bar (the clear ✕)."""
-
-    def __init__(self, glyph: str, label: str) -> None:
-        super().__init__()
-        self._glyph = glyph
-        self.setObjectName("x")
-        self.setFixedSize(38, 38)
-        self.setAccessibleName(label)
-        self.setFlat(True)
-
-    def paintEvent(self, _) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        hot = self.underMouse()
-        if hot:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(T.white(34 if self.isDown() else 26))
-            p.drawRoundedRect(QRectF(self.rect()), 10, 10)
-        glyphs.draw(p, self._glyph, QRectF(11, 11, 16, 16),
+            p.setBrush(T.white(34 if self.isDown() else self._hover_alpha))
+            p.drawRoundedRect(QRectF(self.rect()), self._radius, self._radius)
+        inset = (self.width() - self._glyph_px) / 2.0
+        glyphs.draw(p, self._glyph, QRectF(inset, inset, self._glyph_px, self._glyph_px),
                     T.qc(T.TEXT if hot else T.TEXT_DIM), 2.0)
         p.end()
 
@@ -1520,7 +1517,7 @@ class _BulkBar(QWidget):
             f"QWidget#bulk {{ background: {T.SURFACE_2}; border: 1px solid rgba(255,255,255,31);"
             " border-radius: 16px; }"
             " QPushButton { min-height: 38px; max-height: 38px; padding: 0 12px; border: none;"
-            f" border-radius: 10px; background: rgba(255,255,255,15); color: {T.TEXT}; {T.css_font(12.5)} }}"
+            f" border-radius: 10px; background: rgba(255,255,255,15); color: {T.TEXT}; {T.css_font(12)} }}"
             " QPushButton:hover { background: rgba(255,255,255,26); }"
             " QPushButton:disabled { color: rgba(255,255,255,80); background: rgba(255,255,255,8); }"
             f" QPushButton#danger {{ background: {T.rgba(T.CORAL, 0.16)};"
@@ -1540,7 +1537,10 @@ class _BulkBar(QWidget):
         self.btn_move     = QPushButton("Move to\u2026")
         self.btn_delete   = QPushButton("Delete")
         self.btn_delete.setObjectName("danger")
-        self.btn_clear    = _BarIcon("close", "Clear selection")
+        self.btn_clear    = _GlyphButton(
+            "close", "Clear selection", size=38, radius=10, glyph_px=16,
+            hover_alpha=26, obj_name="x",
+        )
         self.btn_clear.setToolTip("Clear selection (Esc)")
         self.btn_star.setToolTip("Star (S)")
         self.btn_compress.setToolTip("Compress with the Balanced preset")
@@ -1707,8 +1707,10 @@ class _StorageCard(QWidget):
         col = QVBoxLayout()
         col.setSpacing(3)
         self.title = QLabel("")
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
         self.title.setStyleSheet(f"color: {T.TEXT}; background: transparent; border: none; {T.css_font(13, 600)}")
         self.sub = QLabel("")
+        self.sub.setTextFormat(Qt.TextFormat.PlainText)
         self.sub.setWordWrap(True)
         self.sub.setStyleSheet(f"color: {T.TEXT_DIM}; background: transparent; border: none; {T.css_font(12)}")
         col.addWidget(self.title)
@@ -1720,7 +1722,7 @@ class _StorageCard(QWidget):
         self.review.setStyleSheet(
             "QPushButton { min-height: 36px; max-height: 36px; padding: 0 14px; border-radius: 10px;"
             " border: 1px solid rgba(255,255,255,36); background: rgba(255,255,255,13);"
-            f" color: {T.TEXT}; {T.css_font(12.5, 500)} }}"
+            f" color: {T.TEXT}; {T.css_font(12, 500)} }}"
             " QPushButton:hover { background: rgba(255,255,255,26); }")
         self.review.clicked.connect(on_review)
         lay.addWidget(self.review, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1815,6 +1817,9 @@ class GalleryPanel(QWidget):
         self.setFixedWidth(_WIDTH)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         _solid_bg(self)
+        self._bulk: _BulkBar | None = None
+        self._storage: _StorageCard | None = None
+        self._search: QLineEdit | None = None
         self._build_ui()
         self._bulk = _BulkBar(self, self._star_selection, self._compress_selection,
                               self._move_selection, self._delete_selection,
@@ -1822,6 +1827,23 @@ class GalleryPanel(QWidget):
         self._move_bridge = _MoveBridge(self)
         self._move_bridge.moved.connect(self._on_file_moved)
         self._move_bridge.finished.connect(self._on_move_finished)
+
+    def set_monitor(self, monitor: int) -> None:
+        self._monitor = max(0, int(monitor))
+
+    def shutdown(self) -> None:
+        self._teardown()
+        self._stop_entrance()
+        _settle(self._rise_anim)
+        self._rise_anim = None
+        if self._anim is not None:
+            self._anim.stop()
+            self._anim = None
+        self.hide()
+        if self._backdrop is not None and not sip.isdeleted(self._backdrop):
+            self._backdrop.hide()
+            self._backdrop.deleteLater()
+            self._backdrop = None
 
     def _get_screen(self):
         screens = QApplication.screens()
@@ -2033,7 +2055,7 @@ class GalleryPanel(QWidget):
         return (
             "QPushButton { min-height: 30px; max-height: 30px; padding: 0 12px; border-radius: 15px;"
             " border: 1px solid rgba(255,255,255,26); background: transparent;"
-            f" color: {T.TEXT_2}; {T.css_font(12.5)} }}"
+            f" color: {T.TEXT_2}; {T.css_font(12)} }}"
             " QPushButton:hover { border-color: rgba(255,255,255,56); }"
             f" QPushButton:checked {{ background: {T.LIME}; border-color: {T.LIME};"
             f" color: {T.ON_LIME}; font-weight: 600; }}")
@@ -2067,7 +2089,7 @@ class GalleryPanel(QWidget):
 
             def add_chip(value: str, text: str, tip: str) -> None:
                 b = QPushButton(text)
-                b.setToolTip(tip)
+                b.setToolTip(f"<span style='white-space:pre'>{html.escape(tip)}</span>")
                 b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
                 b.setProperty("folder", value)
                 b.setCheckable(True)
@@ -2174,6 +2196,7 @@ class GalleryPanel(QWidget):
                 f"color: {T.TEXT_FAINT}; background: transparent; {T.css_font(13)}")
             self._content_lay.insertWidget(0, lbl)
             self._focus_card = None
+            self._sync_selection()
             self._update_pulse()
             if animate:
                 self._start_entrance()
@@ -2352,6 +2375,9 @@ class GalleryPanel(QWidget):
         self._pulse.stop()
         self._motion.stop()
         self._hover_card = None
+        for card in self._all_cards():
+            if not sip.isdeleted(card):
+                card._end_preview(clear_frames=True)
         self._stop_entrance()
         _settle(self._rise_anim)
         self._rise_anim = None
@@ -2384,8 +2410,8 @@ class GalleryPanel(QWidget):
         self._refresh_storage()
         try:
             self._on_changed(action, video, new_path)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[GalleryPanel] on_changed handler failed: {exc}")
         return None
 
     # ── Slide animation ───────────────────────────────────────────────────
@@ -2400,30 +2426,35 @@ class GalleryPanel(QWidget):
         self.move(hidden)
         if not self.isVisible():
             self.show()
-        self._backdrop.show_on(self._get_screen().geometry())
-        self._slide(hidden, shown)
+        if self._backdrop is not None:
+            self._backdrop.show_on(self._get_screen().geometry())
+        # Focus-loss autoclose arms once the slide-in has landed.
+        self._slide(hidden, shown, on_done=self._arm_autoclose)
         self._open_motion()
         self.raise_()  # ensure panel sits above the backdrop
         self.activateWindow()
         self.setFocus()
-        QTimer.singleShot(_ANIM_MS + 50, self._arm_autoclose)
 
-    def hide_panel(self, force: bool = False) -> None:
+    def _finish_hide(self) -> None:
+        self.hide()
+        self._on_close()
+
+    def hide_panel(self) -> None:
         if not self._visible_target:
             return
-        self._teardown(force)
+        self._teardown()
         shown, hidden, _ = self._positions()
-        self._slide(shown, hidden, on_done=lambda: (self.hide(), self._on_close()))
+        self._slide(shown, hidden, on_done=self._finish_hide)
 
-    def close_silent(self, force: bool = False) -> None:
+    def close_silent(self) -> None:
         """Hide without triggering the on_close callback (no quick menu reopen)."""
         if not self._visible_target:
             return
-        self._teardown(force)
+        self._teardown()
         shown, hidden, _ = self._positions()
         self._slide(shown, hidden, on_done=self.hide)
 
-    def _teardown(self, force: bool = False) -> None:
+    def _teardown(self) -> None:
         """Shared shutdown for every close path: stop autoclose, drop the
         backdrop, and close linked companions (the video player) so the panel
         never leaves an orphaned window on screen."""
@@ -2433,7 +2464,8 @@ class GalleryPanel(QWidget):
         if self._active_sheet is not None:
             self._active_sheet.dismiss()
         self._modal_depth = 0
-        self._backdrop.dismiss()
+        if self._backdrop is not None:
+            self._backdrop.dismiss()
         for w in self._linked_companions:
             if w is not None and w.isVisible():
                 closer = getattr(w, "close_player", None)
@@ -2676,14 +2708,14 @@ class GalleryPanel(QWidget):
         try:
             # The owner patches its list and rescans; send the old path along.
             self._on_changed("moved", dict(video, path=old), new_path)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[GalleryPanel] move notify failed: {exc}")
 
     def _on_move_finished(self) -> None:
         self._moving = False
         self._rebuild_filter()
         self._rebuild_grid(keep_scroll=True)
-        failed, self._move_failed = getattr(self, "_move_failed", []), []
+        failed, self._move_failed = self._move_failed, []
         if failed:
             listed = "\n".join(failed[:3]) + (f"\n…and {len(failed) - 3} more" if len(failed) > 3 else "")
             _ModalSheet(self, title=f"Could not move {len(failed)} file{'s' if len(failed) != 1 else ''}",
@@ -2698,7 +2730,7 @@ class GalleryPanel(QWidget):
                 and not self._stars.is_starred(v.get("path", ""))]
 
     def _refresh_storage(self) -> None:
-        if not hasattr(self, "_storage"):
+        if self._storage is None:
             return
         show = self._quota_gb > 0
         self._storage_wrap.setVisible(show)
@@ -2744,7 +2776,6 @@ class GalleryPanel(QWidget):
         msg = ("\n".join(lines)
                + f"\n\n{_short_size(total)} in unstarred clips older than"
                f" {d} day{'s' if d != 1 else ''}.\nStarred clips are never included.")
-        self._review_videos = vids
         confirm_delete_many(self, vids, self._on_tile_changed, on_done=self._sync_selection,
                             title=f"Clean up {n} clip{'s' if n != 1 else ''}?",
                             message=msg, ok_text=f"Move {n} to Recycle Bin")
@@ -2760,13 +2791,13 @@ class GalleryPanel(QWidget):
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
-        if hasattr(self, "_bulk") and self._bulk._shown:
+        if self._bulk is not None and self._bulk._shown:
             self._bulk.place(True)
 
     # ── Keyboard ─────────────────────────────────────────────────────────────
 
     def eventFilter(self, obj, event) -> bool:
-        if obj is getattr(self, "_search", None) and event.type() == QEvent.Type.KeyPress:
+        if self._search is not None and obj is self._search and event.type() == QEvent.Type.KeyPress:
             if event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Escape):
                 # Leave the search field for the grid
                 self.setFocus()

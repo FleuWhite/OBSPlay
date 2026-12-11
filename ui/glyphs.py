@@ -7,7 +7,18 @@ toolbar buttons and the 40 px notification wells alike.
 from __future__ import annotations
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+
+
+def glyph_icon(name: str, color: str | QColor, px: int = 16, width: float = 2.0) -> QIcon:
+    """Render a vector glyph into a crisp 2x DPR ``QIcon``."""
+    pm = QPixmap(px * 2, px * 2)
+    pm.setDevicePixelRatio(2.0)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    draw(p, name, QRectF(0, 0, px, px), QColor(color) if isinstance(color, str) else color, width)
+    p.end()
+    return QIcon(pm)
 
 
 def _path(*segments) -> QPainterPath:
@@ -155,6 +166,48 @@ def _volume(p, c):
     p.drawArc(QRectF(11, 8, 8, 8), -60 * 16, 120 * 16)
 
 
+def _volume_off(p, _c):
+    p.drawPath(_path(("M", 4, 9.5), ("L", 8, 9.5), ("L", 13, 5), ("L", 13, 19),
+                     ("L", 8, 14.5), ("L", 4, 14.5), ("Z",)))
+    p.drawLine(QPointF(16.5, 9.5), QPointF(21, 14.5))
+    p.drawLine(QPointF(21, 9.5), QPointF(16.5, 14.5))
+
+
+def _mic(p, _c):
+    p.drawRoundedRect(QRectF(9, 3.5, 6, 10.5), 3, 3)
+    p.drawArc(QRectF(6, 7.5, 12, 10), 180 * 16, 180 * 16)
+    p.drawLine(QPointF(12, 17.5), QPointF(12, 20.5))
+    p.drawLine(QPointF(9, 20.5), QPointF(15, 20.5))
+
+
+def _mic_off(p, c):
+    _mic(p, c)
+    p.drawLine(QPointF(4.5, 4.5), QPointF(19.5, 19.5))
+
+
+def _pin(p, _c):
+    p.drawPath(_path(("M", 9, 4), ("L", 15, 4), ("L", 14, 10), ("L", 17.5, 13.5),
+                     ("L", 6.5, 13.5), ("L", 10, 10), ("Z",)))
+    p.drawLine(QPointF(12, 13.5), QPointF(12, 20.5))
+
+
+def _lock(p, _c):
+    p.drawRoundedRect(QRectF(5.5, 11, 13, 9.5), 2.5, 2.5)
+    p.drawArc(QRectF(8, 4.5, 8, 10), 0, 180 * 16)
+    p.drawLine(QPointF(8, 9.5), QPointF(8, 11))
+    p.drawLine(QPointF(16, 9.5), QPointF(16, 11))
+
+
+def _unlock(p, _c):
+    p.drawRoundedRect(QRectF(5.5, 11, 13, 9.5), 2.5, 2.5)
+    p.drawArc(QRectF(8, 4.5, 8, 10), 20 * 16, 160 * 16)
+    p.drawLine(QPointF(8, 9.5), QPointF(8, 11))
+
+
+def _chevron_down(p, _c):
+    p.drawPath(_lines((6.5, 9.5), (12, 15), (17.5, 9.5)))
+
+
 def _star(p, c):
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(c)
@@ -193,6 +246,8 @@ _GLYPHS = {
     "grid": _grid, "folder": _folder, "sliders": _sliders,
     "download": _download, "scissors": _scissors, "music": _music,
     "search": _search, "expand": _expand, "restart": _restart,
-    "play": _play, "pause": _pause, "volume": _volume, "star": _star,
-    "logo": _logo, "film": _film, "image": _image,
+    "play": _play, "pause": _pause, "volume": _volume, "volume_off": _volume_off,
+    "mic": _mic, "mic_off": _mic_off, "pin": _pin, "lock": _lock, "unlock": _unlock,
+    "chevron_down": _chevron_down,
+    "star": _star, "logo": _logo, "film": _film, "image": _image,
 }

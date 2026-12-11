@@ -13,6 +13,7 @@ hand and turn into a restart loop.
 from __future__ import annotations
 
 import os
+import time
 from typing import Callable
 
 from core import obs_backup, obs_launcher, obs_locator, obs_setup
@@ -115,9 +116,8 @@ def run_full_setup(
             raise SetupError(
                 "OBS did not close. Please close it manually and try again."
             )
-        # Capture the state OBS has just flushed, not a potentially stale copy
-        # from while it was still running.
-        obs_launcher.wait_until_stopped(2.0)
+        # Give OBS's final ini flush a brief moment to land before reading it.
+        time.sleep(0.5)
 
     try:
         snapshot = obs_backup.create_snapshot()
@@ -177,11 +177,13 @@ def run_full_setup(
     }
 
 
-def ensure_running(progress: ProgressFn | None = None) -> dict:
+def ensure_running(progress: ProgressFn | None = None, config=None) -> dict:
     """Light path for subsequent launches: websocket on, OBS up.
 
     Enabling the websocket needs OBS closed, so that branch still restarts it —
     but it only happens if the user turned the server off behind our back.
+    If Settings recorded deferred OBS profile edits ("Later"), apply them
+    cleanly while OBS is closed before launching it.
     """
     def report(message: str) -> None:
         if progress:
@@ -193,15 +195,29 @@ def ensure_running(progress: ProgressFn | None = None) -> dict:
     if not websocket_cfg["enabled"]:
         if obs_launcher.is_running():
             report("Closing OBS to re-enable the WebSocket server…")
-            obs_launcher.stop()
+            if not obs_launcher.stop():
+                raise SetupError(
+                    "OBS did not close. Please close it manually and try again."
+                )
+            time.sleep(0.5)
         websocket_cfg = obs_setup.enable_websocket()
 
     if not obs_launcher.is_running():
+        if config is not None and (config.get("recording") or {}).get("profile_dirty"):
+            recording = config.get("recording") or {}
+            folder = (config.get("gallery", "recordings_path", "") or "").strip()
+            try:
+                obs_setup.write_profile(
+                    recordings_dir=folder or default_recordings_dir(),
+                    quality=recording.get("quality", obs_setup.DEFAULT_QUALITY),
+                    fps=int(recording.get("fps", 60)),
+                    replay_seconds=int(recording.get("replay_seconds", 300)),
+                )
+                config.set("recording", "profile_dirty", False)
+                config.save()
+            except Exception as exc:
+                print(f"[OBSPlay] Deferred OBS profile update failed: {exc}")
         report("Starting OBS…")
-        try:
-            obs_setup.undo_tray_start()
-        except Exception:
-            pass  # cosmetic only; never block OBS from starting over it
         # Open OBS on whatever the user last had selected.  Forcing --profile
         # and --collection here would undo a hand-picked profile on every
         # launch — exactly the fight this module's docstring promises to avoid,
@@ -288,20 +304,23 @@ def ensure_scene_collection(ws, switch: bool = False, progress: ProgressFn | Non
         changed = True
 
     for name, kind, tracks in _AUDIO_SOURCES:
-        if name not in have:
-            report(f"Adding {name}…")
-            if ws.request("CreateInput", {
-                "sceneName": scene,
-                "inputName": name,
-                "inputKind": kind,
-                "inputSettings": {},
-                "sceneItemEnabled": True,
-            }) is None:
-                continue
-            changed = True
+        if name in have:
+            continue
+        report(f"Adding {name}…")
+        if ws.request("CreateInput", {
+            "sceneName": scene,
+            "inputName": name,
+            "inputKind": kind,
+            "inputSettings": {},
+            "sceneItemEnabled": True,
+        }) is None:
+            continue
+        changed = True
+        # Send all 6 tracks explicitly: OBS enables every track on new inputs,
+        # so omitting False entries would leave Desktop and Mic mixed on all 6.
         ws.request("SetInputAudioTracks", {
             "inputName": name,
-            "inputAudioTracks": {str(t): True for t in tracks},
+            "inputAudioTracks": {str(t): (t in tracks) for t in range(1, 7)},
         })
 
     return changed

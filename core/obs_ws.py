@@ -18,17 +18,15 @@ pumps incoming frames.  Requests from other threads are serialised through
 ``_send_lock`` and correlated by requestId.  Loss of connection drops back into
 the retry loop; the caller never has to think about reconnecting.
 
-Events are re-emitted on the EventBus under the same ``obs.*`` names the UDP
-bridge used, so the overlay modules are unaffected by this transport swap.
+Events are re-emitted on the EventBus under ``obs.*`` names so overlay modules
+stay decoupled from the obs-websocket wire format.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
-import os
 import socket
-import subprocess
 import threading
 import time
 import uuid
@@ -36,6 +34,7 @@ from typing import Any, Callable
 
 import websocket
 
+from core import track_names, winapi
 from core.event_bus import EventBus
 
 # ---------------------------------------------------------------------------
@@ -45,6 +44,7 @@ from core.event_bus import EventBus
 OP_HELLO = 0
 OP_IDENTIFY = 1
 OP_IDENTIFIED = 2
+OP_REIDENTIFY = 3
 OP_EVENT = 5
 OP_REQUEST = 6
 OP_REQUEST_RESPONSE = 7
@@ -52,13 +52,14 @@ OP_REQUEST_RESPONSE = 7
 RPC_VERSION = 1
 
 # EventSubscription bit flags — General|Config|Scenes|Inputs|Outputs.
-# Deliberately excludes the high-volume categories (volume meters, transform
-# changes) that we have no use for.
+# InputVolumeMeters (high-volume, ~20 Hz) is toggled dynamically via Reidentify
+# only while the quick menu is visible.
 _SUB_GENERAL = 1 << 0
 _SUB_CONFIG = 1 << 1
 _SUB_SCENES = 1 << 2
 _SUB_INPUTS = 1 << 3
 _SUB_OUTPUTS = 1 << 6
+_SUB_INPUT_VOLUME_METERS = 1 << 16
 _EVENT_SUBSCRIPTIONS = _SUB_GENERAL | _SUB_CONFIG | _SUB_SCENES | _SUB_INPUTS | _SUB_OUTPUTS
 
 _RECONNECT_DELAY = 2.0   # seconds between connection attempts
@@ -78,7 +79,14 @@ _REPLAY_STATES = {
     "OBS_WEBSOCKET_OUTPUT_STOPPED": "obs.replay_buffer_stopped",
 }
 
-_NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# Pure visual sources — skipping them avoids noisy GetInputVolume rejections.
+_VISUAL_ONLY_KINDS = {
+    "monitor_capture", "image_source", "color_source",
+    "text_gdiplus", "text_ft2_source", "slideshow",
+}
+
+_CAPTURE_AUDIO_SETTING = track_names.CAPTURE_AUDIO_SETTING
+_SHORT_INPUT_LABELS = track_names.SHORT_INPUT_LABELS
 
 
 def _auth_response(password: str, salt: str, challenge: str) -> str:
@@ -113,14 +121,13 @@ class OBSWebSocket:
         self._thread: threading.Thread | None = None
         self._running = False
         self._identified = False
+        self._meters_enabled = False
 
         self._send_lock = threading.Lock()
         self._pending: dict[str, _PendingRequest] = {}
         self._pending_lock = threading.Lock()
+        self._last_connect_err = ""
 
-        # Called with (connected: bool) whenever the link state flips. Runs on
-        # the supervisor thread, so it must not issue blocking requests.
-        self._on_state: Callable[[bool], None] | None = None
         # Called after each successful connect, on a worker thread — blocking
         # requests are fine here.
         self._on_ready: Callable[[], None] | None = None
@@ -130,9 +137,6 @@ class OBSWebSocket:
     @property
     def connected(self) -> bool:
         return self._identified
-
-    def set_state_callback(self, fn: Callable[[bool], None]) -> None:
-        self._on_state = fn
 
     def set_ready_callback(self, fn: Callable[[], None]) -> None:
         """Run *fn* after every successful connect, on a thread that may block."""
@@ -149,14 +153,6 @@ class OBSWebSocket:
         self._running = False
         self._close_socket()
 
-    def update_connection(self, port: int, password: str) -> None:
-        """Point at a different server; reconnects if anything actually changed."""
-        if port == self._port and password == self._password:
-            return
-        self._port = port
-        self._password = password
-        self._close_socket()   # supervisor picks up the new values on retry
-
     # ------------------------------------------------------------------ supervisor thread
 
     def _supervise(self) -> None:
@@ -164,11 +160,15 @@ class OBSWebSocket:
             try:
                 self._connect_and_identify()
             except Exception as exc:
-                self._log(f"connect failed: {exc}")
+                err_text = str(exc)
+                if err_text != self._last_connect_err:
+                    self._last_connect_err = err_text
+                    self._log(f"connect failed: {err_text}")
                 self._close_socket()
                 self._sleep_interruptible(_RECONNECT_DELAY)
                 continue
 
+            self._last_connect_err = ""
             self._set_connected(True)
             # Blocking requests are resolved by _recv_loop below, so the initial
             # state sync has to run off this thread or it would deadlock itself.
@@ -196,6 +196,7 @@ class OBSWebSocket:
         ws = websocket.create_connection(
             f"ws://{self._host}:{self._port}",
             timeout=_RECV_TIMEOUT,
+            http_no_proxy=["127.0.0.1", "localhost"],
         )
         self._ws = ws
 
@@ -205,7 +206,7 @@ class OBSWebSocket:
 
         payload: dict[str, Any] = {
             "rpcVersion": RPC_VERSION,
-            "eventSubscriptions": _EVENT_SUBSCRIPTIONS,
+            "eventSubscriptions": self._current_subscriptions(),
         }
         auth = (hello.get("d") or {}).get("authentication")
         if auth:
@@ -213,6 +214,10 @@ class OBSWebSocket:
                 raise ConnectionError("OBS requires a password but none is configured")
             payload["authentication"] = _auth_response(
                 self._password, auth["salt"], auth["challenge"]
+            )
+        elif self._password:
+            raise ConnectionError(
+                "OBS server did not request authentication despite configured password"
             )
 
         ws.send(json.dumps({"op": OP_IDENTIFY, "d": payload}))
@@ -277,11 +282,6 @@ class OBSWebSocket:
 
     def _set_connected(self, up: bool) -> None:
         self._bus.emit("obs.connected" if up else "obs.disconnected")
-        if self._on_state is not None:
-            try:
-                self._on_state(up)
-            except Exception:
-                pass
 
     # ------------------------------------------------------------------ events
 
@@ -304,6 +304,73 @@ class OBSWebSocket:
             self._bus.emit("obs.exiting")
         elif etype == "CurrentProfileChanged":
             self._bus.emit("obs.profile_changed", profile=data.get("profileName", ""))
+        elif etype == "InputMuteStateChanged":
+            self._bus.emit(
+                "obs.input_mute_changed",
+                input_name=data.get("inputName", ""),
+                muted=bool(data.get("inputMuted", False)),
+            )
+        elif etype == "InputVolumeChanged":
+            self._bus.emit(
+                "obs.input_volume_changed",
+                input_name=data.get("inputName", ""),
+                volume_mul=float(data.get("inputVolumeMul", 1.0)),
+                volume_db=float(data.get("inputVolumeDb", 0.0)),
+            )
+        elif etype == "InputSettingsChanged":
+            self._bus.emit(
+                "obs.input_settings_changed",
+                input_name=data.get("inputName", ""),
+                settings=data.get("inputSettings") or {},
+            )
+        elif etype in ("InputCreated", "InputRemoved", "InputNameChanged"):
+            self._bus.emit("obs.inputs_changed")
+        elif etype == "InputVolumeMeters":
+            levels: dict[str, float] = {}
+            for entry in data.get("inputs") or ():
+                name = entry.get("inputName", "")
+                if not name:
+                    continue
+                peak = 0.0
+                for ch in entry.get("inputLevelsMul") or ():
+                    if isinstance(ch, (list, tuple)) and ch:
+                        # obs-websocket v5 channel tuple: [magnitude, peak, inputPeak]
+                        # Use max of magnitude and instantaneous inputPeak (fallback peak)
+                        v = float(ch[2]) if len(ch) > 2 else float(ch[0])
+                        m = float(ch[0])
+                        if v > peak:
+                            peak = v
+                        if m > peak:
+                            peak = m
+                levels[name] = peak
+            self._bus.emit("obs.volume_meters", levels=levels)
+
+    def _current_subscriptions(self) -> int:
+        mask = _EVENT_SUBSCRIPTIONS
+        if self._meters_enabled:
+            mask |= _SUB_INPUT_VOLUME_METERS
+        return mask
+
+    def set_volume_meters_enabled(self, enabled: bool) -> None:
+        """Turn OBS InputVolumeMeters streaming on/off via Reidentify (op 3).
+        Non-blocking: safe to call from the Qt thread."""
+        enabled = bool(enabled)
+        if enabled == self._meters_enabled:
+            return
+        self._meters_enabled = enabled
+        if not self._identified:
+            return
+        frame = json.dumps({
+            "op": OP_REIDENTIFY,
+            "d": {"eventSubscriptions": self._current_subscriptions()},
+        })
+        try:
+            with self._send_lock:
+                ws = self._ws
+                if ws is not None:
+                    ws.send(frame)
+        except Exception as exc:
+            self._log(f"Reidentify failed: {exc}")
 
     # ------------------------------------------------------------------ requests
 
@@ -399,18 +466,124 @@ class OBSWebSocket:
 
     def _open_recordings(self) -> None:
         path = self.record_directory()
-        if not path or not os.path.isdir(path):
-            return
-        # ShellExecuteW honours the AllowSetForegroundWindow granted by the quick
-        # menu, so Explorer opens on top instead of behind the game.
-        try:
-            os.startfile(os.path.normpath(path))
-        except OSError:
-            subprocess.Popen(["explorer", os.path.normpath(path)], creationflags=_NO_WIN)
+        if path:
+            winapi.open_directory_in_explorer(path)
 
     def record_directory(self) -> str:
         resp = self.request("GetRecordDirectory")
         return (resp or {}).get("recordDirectory", "")
+
+    def set_input_mute(self, input_name: str, muted: bool) -> None:
+        if input_name:
+            self.request(
+                "SetInputMute",
+                {"inputName": input_name, "inputMuted": bool(muted)},
+                wait=False,
+            )
+
+    def set_input_volume(self, input_name: str, volume_mul: float) -> None:
+        if input_name:
+            self.request(
+                "SetInputVolume",
+                {"inputName": input_name, "inputVolumeMul": max(0.0, float(volume_mul))},
+                wait=False,
+            )
+
+    def set_input_device(self, input_name: str, device_id: str) -> None:
+        if input_name:
+            self.request(
+                "SetInputSettings",
+                {
+                    "inputName": input_name,
+                    "inputSettings": {"device_id": device_id},
+                    "overlay": True,
+                },
+                wait=False,
+            )
+
+    def audio_inputs(self) -> list[dict]:
+        """Snapshot every active audio input with mute, volume, and (for mics)
+        the selected + available WASAPI devices. Blocking: call off the Qt thread."""
+        if not self.connected:
+            return []
+        resp = self.request("GetInputList")
+        if resp is None:
+            return []
+
+        entries: dict[str, str] = {}
+        for item in resp.get("inputs", []):
+            name = item.get("inputName", "")
+            kind = item.get("unversionedInputKind") or item.get("inputKind", "")
+            if not name or kind in _VISUAL_ONLY_KINDS:
+                continue
+            if kind in _CAPTURE_AUDIO_SETTING:
+                s = (self.request("GetInputSettings", {"inputName": name}) or {}).get("inputSettings") or {}
+                if not s.get(_CAPTURE_AUDIO_SETTING[kind]):
+                    continue
+            entries[name] = kind
+
+        special = self.request("GetSpecialInputs") or {}
+        mic_specials = {special.get(k) for k in ("mic1", "mic2", "mic3", "mic4") if special.get(k)}
+        desk_specials = {special.get(k) for k in ("desktop1", "desktop2") if special.get(k)}
+        for name in (*mic_specials, *desk_specials):
+            if name and name not in entries:
+                entries[name] = (
+                    "wasapi_input_capture" if name in mic_specials else "wasapi_output_capture"
+                )
+
+        result: list[dict] = []
+        for name, kind in entries.items():
+            vol = self.request("GetInputVolume", {"inputName": name})
+            if vol is None:
+                continue
+            mute_resp = self.request("GetInputMute", {"inputName": name}) or {}
+            is_mic = (kind == "wasapi_input_capture") or (name in mic_specials)
+            is_desktop = (kind == "wasapi_output_capture") or (name in desk_specials)
+
+            device_id = ""
+            device_name = ""
+            devices: list[dict] = []
+            if is_mic:
+                settings_resp = self.request("GetInputSettings", {"inputName": name}) or {}
+                settings = settings_resp.get("inputSettings") or {}
+                device_id = str(settings.get("device_id") or "default")
+                props = self.request(
+                    "GetInputPropertiesListPropertyItems",
+                    {"inputName": name, "propertyName": "device_id"},
+                ) or {}
+                for d in props.get("propertyItems", []):
+                    val = str(d.get("itemValue") or "")
+                    dname = str(d.get("itemName") or val)
+                    enabled = bool(d.get("itemEnabled", True))
+                    devices.append({"id": val, "name": dname, "enabled": enabled})
+                    if val == device_id:
+                        device_name = dname
+                if not device_name:
+                    device_name = "Default" if device_id in ("", "default") else "Unavailable device"
+
+            result.append({
+                "name": name,
+                "label": _SHORT_INPUT_LABELS.get(name, name),
+                "kind": kind,
+                "is_mic": is_mic,
+                "is_desktop": is_desktop,
+                "muted": bool(mute_resp.get("inputMuted", False)),
+                "volume_mul": float(vol.get("inputVolumeMul", 1.0)),
+                "volume_db": float(vol.get("inputVolumeDb", 0.0)),
+                "device_id": device_id,
+                "device_name": device_name,
+                "devices": devices,
+            })
+
+        def _order(it: dict) -> tuple[int, str]:
+            if it["is_mic"]:
+                return (0, it["name"].lower())
+            if it["is_desktop"]:
+                return (1, it["name"].lower())
+            return (2, it["name"].lower())
+
+        result.sort(key=_order)
+        return result
 
     def current_state(self) -> dict:
         """Poll the live recording/replay state, for use right after connecting."""

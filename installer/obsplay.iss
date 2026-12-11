@@ -10,11 +10,11 @@
 #ifdef OBSPlayTestBuild
 AppId={{868BEA3F-45A2-4F9C-A1C0-CEAE15437C8B}
 OutputBaseFilename=OBSPlay-Setup-{#AppVersion}-Test
-AppMutex=Global\OBSPlay_Installer_Test_Mutex
+AppMutex=Local\OBSPlay_Installer_Test_Mutex,Global\OBSPlay_Installer_Test_Mutex
 #else
 AppId={{504A32A6-CB40-42CC-AC1B-D41670BE3DD7}
 OutputBaseFilename=OBSPlay-Setup-{#AppVersion}
-AppMutex=Global\OBSPlay_SingleInstance_Mutex
+AppMutex=Local\OBSPlay_SingleInstance_Mutex,Global\OBSPlay_SingleInstance_Mutex
 #endif
 AppName={#AppName}
 AppVersion={#AppVersion}
@@ -73,4 +73,7 @@ Name: "{autodesktop}\OBSPlay"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{ap
 Filename: "{app}\{#AppExeName}"; Description: "Launch OBSPlay"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}"
+; Only remove OBSPlay's own runtime subdirectory and the install directory if
+; empty — never recursively delete unrelated user files inside a custom {app}.
+Type: filesandordirs; Name: "{app}\_internal"
+Type: dirifempty; Name: "{app}"

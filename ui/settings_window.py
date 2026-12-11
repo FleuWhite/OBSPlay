@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 
 from PyQt6.QtCore import QEasingCurve, QObject, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFontMetrics, QKeySequence, QPainter, QPalette, QPen, QShortcut
@@ -26,13 +27,13 @@ from PyQt6.QtWidgets import (
     QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from core import obs_launcher, obs_setup
+from core import bootstrap, obs_launcher, obs_setup, winapi
 from core.config import Config
 from core.version import APP_VERSION, REPOSITORY_URL
 from ui import anim, glyphs
 from ui import tokens as T
 from ui.controls import (
-    Card, Disclosure, HotkeyEdit, ScreenPicker, Segmented, Switch, T_weight, label, mix,
+    Card, Disclosure, HotkeyEdit, ScreenPicker, Segmented, Switch, label,
 )
 from ui.theme import STYLESHEET
 
@@ -106,7 +107,7 @@ class _Bridge(QObject):
     """Results of websocket/profile work done off the UI thread."""
     folder_applied = pyqtSignal(bool)      # True: live in OBS; False: after restart
     profile_written = pyqtSignal(str)      # "" or an error
-    restart_done = pyqtSignal(str)         # "" or an error
+    restart_done = pyqtSignal(str, dict)   # (error, applied_target)
 
 
 # ── sidebar ─────────────────────────────────────────────────────────────────
@@ -157,7 +158,7 @@ class _NavItem(QAbstractButton):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(T.white(round(bg)))
             p.drawRoundedRect(r, 10, 10)
-        col = mix(T.qc(T.TEXT_DIM), T.qc(T.TEXT), max(a, h))
+        col = T.mix(T.qc(T.TEXT_DIM), T.qc(T.TEXT), max(a, h))
         if self._dim and a < 0.5:
             col = T.qc(T.TEXT_FAINT, 150)
         font = T.font(13.5)
@@ -168,7 +169,7 @@ class _NavItem(QAbstractButton):
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.text())
         x = 12 + fm.horizontalAdvance(self.text()) + 8
         if self._badge:
-            bf = T.font(10.5, T_weight(600))
+            bf = T.font(10.5, T.weight(600))
             bw = QFontMetrics(bf).horizontalAdvance(self._badge) + 12
             br = QRectF(x, r.center().y() - 8, bw, 16)
             p.setPen(Qt.PenStyle.NoPen)
@@ -208,7 +209,7 @@ class _LogoRow(QWidget):
         p.setBrush(T.qc(T.LIME))
         p.drawRoundedRect(tile, 8, 8)
         glyphs.draw(p, "logo", QRectF(16, 6, 16, 16), T.qc(T.ON_LIME), 2.4)
-        p.setFont(T.font(15, T_weight(600)))
+        p.setFont(T.font(15, T.weight(600)))
         p.setPen(T.qc(T.TEXT))
         p.drawText(QRectF(48, 0, self.width() - 48, 28),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Settings")
@@ -319,7 +320,7 @@ class _SearchBox(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         f = self._focus.v
-        p.setPen(QPen(mix(T.white(20), T.qc(T.LIME, 115), f), 1))
+        p.setPen(QPen(T.mix(T.white(20), T.qc(T.LIME, 115), f), 1))
         p.setBrush(T.white(round(13 + 5 * f)))
         p.drawRoundedRect(r, 12, 12)
         glyphs.draw(p, "search", QRectF(14, 14, 16, 16), T.qc(T.TEXT_DIM), 2.0)
@@ -338,10 +339,8 @@ class _SavedBadge(QWidget):
         fm = QFontMetrics(T.font(12.5))
         self.setFixedSize(fm.horizontalAdvance(self._TEXT) + 22 + 24, 30)
         self.setAccessibleName(self._TEXT)
-        self.flashes = 0
 
     def flash(self) -> None:
-        self.flashes += 1
         if self._tw is not None:
             self._tw.stop()
 
@@ -363,7 +362,7 @@ class _SavedBadge(QWidget):
         c = QRectF(12 + 7.5 - 7.5 * k, 15 - 7.5 * k, 15 * k, 15 * k)
         glyphs.draw(p, "check", c, T.qc(T.LIME), 2.4)
         p.setFont(T.font(12.5))
-        p.setPen(mix(T.qc(T.TEXT_DIM), T.qc(T.LIME), v))
+        p.setPen(T.mix(T.qc(T.TEXT_DIM), T.qc(T.LIME), v))
         p.drawText(QRectF(34, 0, self.width() - 34, self.height()),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._TEXT)
         p.end()
@@ -635,6 +634,21 @@ class SettingsWindow(QWidget):
         window.activateWindow()
         return window
 
+    @classmethod
+    def close_singleton(cls) -> None:
+        inst = cls._instance
+        cls._instance = None
+        if inst is None:
+            return
+        try:
+            inst._flush()
+            inst._status_timer.stop()
+            inst._stop_page_motion()
+            inst.close()
+            inst.deleteLater()
+        except RuntimeError:
+            pass
+
     def __init__(self, config: Config, ws, on_check_updates=None,
                  on_test_notification=None) -> None:
         super().__init__()
@@ -652,7 +666,6 @@ class SettingsWindow(QWidget):
         self._page_anims: list = []
         self._banner_tw = None
         self._first_show = True
-        self._query = ""
         self._grids: list[_CardGrid] = []
         self._nav: list[_NavItem] = []
 
@@ -707,7 +720,7 @@ class SettingsWindow(QWidget):
         group = QButtonGroup(self)
         group.setExclusive(True)
         for i, name in enumerate(_PAGES):
-            item = _NavItem(name, badge="NEW" if i == _P_GALLERY else "")
+            item = _NavItem(name)
             group.addButton(item, i)
             sl.addWidget(item)
             self._nav.append(item)
@@ -893,7 +906,6 @@ class SettingsWindow(QWidget):
             adv.body.addWidget(_Row(title, spin))
         adv.about_to_toggle.connect(self._stop_page_motion)
         card.add(adv, "advanced margin opacity transparency font size text")
-        self._notif_adv = adv
 
         self._test_button = _button("Show a test notification")
         self._test_button.clicked.connect(self._test_notification)
@@ -923,7 +935,6 @@ class SettingsWindow(QWidget):
             adv.body.addWidget(_Row(title, spin))
         adv.about_to_toggle.connect(self._stop_page_motion)
         capsule.add(adv, "advanced margin dot size")
-        self._si_adv = adv
 
         quick_menu = self._config.get("quick_menu") or {}
         qm = grid.add(Card("Quick menu", "The overlay panel; its shortcut is under Hotkeys.",
@@ -1137,8 +1148,8 @@ class SettingsWindow(QWidget):
         self._search.edit.selectAll()
 
     def _apply_search(self, text: str) -> None:
-        self._query = text.strip().lower()
-        tokens = self._query.split()
+        query = text.strip().lower()
+        tokens = query.split()
 
         def hit(s: str) -> bool:
             return all(t in s for t in tokens)
@@ -1190,11 +1201,8 @@ class SettingsWindow(QWidget):
 
     def _open_folder(self) -> None:
         folder = self._folder.text().strip()
-        if folder and os.path.isdir(folder):
-            try:
-                os.startfile(folder)                  # noqa: S606 — Windows shell open
-            except OSError:
-                pass
+        if folder:
+            winapi.open_directory_in_explorer(folder)
 
     def _refresh_folder(self) -> None:
         """OBS may have moved the folder (the app syncs it from OBS on connect)."""
@@ -1342,11 +1350,21 @@ class SettingsWindow(QWidget):
         if recording["replay_seconds"] != self._applied["replay_seconds"]:
             self._applied["replay_seconds"] = recording["replay_seconds"]
             if connected:
-                # Live; the buffer only has to be cycled for it to take hold.
+                # Live; update both RecRBTime and the RAM cap RecRBSize so
+                # lengthening the buffer does not get clipped at the old cap.
+                width, height = obs_setup.primary_resolution()
+                rb_mb = obs_setup.replay_buffer_megabytes(
+                    width, height, int(recording["replay_seconds"]),
+                )
                 self._ws.request("SetProfileParameter", {
                     "parameterCategory": "AdvOut",
                     "parameterName": "RecRBTime",
                     "parameterValue": str(recording["replay_seconds"]),
+                }, wait=False)
+                self._ws.request("SetProfileParameter", {
+                    "parameterCategory": "AdvOut",
+                    "parameterName": "RecRBSize",
+                    "parameterValue": str(rb_mb),
                 }, wait=False)
             else:
                 write_profile = True
@@ -1359,28 +1377,36 @@ class SettingsWindow(QWidget):
         if pending != self._pending:
             self._pending = pending
             self._banner_dismissed = False
+            self._config.set("recording", "profile_dirty", bool(pending))
+            self._config.save()
             self._sync_banner()
 
     def _profile_args(self, values: dict) -> dict:
         recording = values["recording"]
         folder = values["gallery"]["recordings_path"]
         return {
-            "recordings_dir": folder or obs_setup.profile_dir() or "",
+            "recordings_dir": folder or bootstrap.default_recordings_dir(),
             "quality": recording["quality"],
             "fps": recording["fps"],
             "replay_seconds": recording["replay_seconds"],
         }
 
     def _write_profile_async(self, values: dict) -> None:
-        """OBS isn't connected: put the change in the profile for its next start.
-        Off the UI thread — write_profile probes the encoders."""
+        """Write the OBS profile if OBS is closed; otherwise mark it dirty so
+        the next OBS restart applies it instead of OBS overwriting it on exit."""
         args = self._profile_args(values)
 
         def job() -> None:
             error = ""
             try:
-                with self._profile_lock:
-                    obs_setup.write_profile(**args)
+                if obs_launcher.is_running():
+                    self._config.set("recording", "profile_dirty", True)
+                    self._config.save()
+                else:
+                    with self._profile_lock:
+                        obs_setup.write_profile(**args)
+                    self._config.set("recording", "profile_dirty", False)
+                    self._config.save()
             except Exception as exc:                        # noqa: BLE001
                 error = str(exc)
             self._bridge.profile_written.emit(error)
@@ -1432,9 +1458,6 @@ class SettingsWindow(QWidget):
         self._banner_tw = anim.tween(_BANNER_MS if show else 320, step,
                                      _EASE if show else QEasingCurve.Type.InOutCubic)
 
-    def banner_visible(self) -> bool:
-        return bool(self._pending) and not self._banner_dismissed
-
     def _banner_later(self) -> None:
         self._banner_dismissed = True
         self._sync_banner()
@@ -1451,23 +1474,31 @@ class SettingsWindow(QWidget):
 
         def job() -> None:
             error = ""
+            # OBS holds its profile in memory and flushes it during WM_CLOSE,
+            # so stop OBS completely BEFORE writing basic.ini / recordEncoder.json.
             try:
-                # The profile is written before OBS starts again: encoder
-                # settings are only read at startup.
-                with self._profile_lock:
-                    obs_setup.write_profile(**args)
+                if obs_launcher.is_running():
+                    if not obs_launcher.stop():
+                        error = "OBS did not close in time. Close it manually and try again."
+                    else:
+                        time.sleep(0.5)
             except Exception as exc:                        # noqa: BLE001
-                error = f"The OBS profile could not be updated: {exc}"
+                error = f"OBS could not be stopped: {exc}"
             if not error:
                 try:
-                    obs_launcher.restart()
+                    with self._profile_lock:
+                        obs_setup.write_profile(**args)
+                except Exception as exc:                    # noqa: BLE001
+                    error = f"The OBS profile could not be updated: {exc}"
+            if not error:
+                try:
+                    obs_launcher.launch()
                 except Exception as exc:                    # noqa: BLE001
                     error = f"OBS could not be restarted: {exc}"
-            self._restart_target = target
-            self._bridge.restart_done.emit(error)
+            self._bridge.restart_done.emit(error, target)
         threading.Thread(target=job, daemon=True, name="SettingsRestartOBS").start()
 
-    def _on_restart_done(self, error: str) -> None:
+    def _on_restart_done(self, error: str, target: dict) -> None:
         self._restarting = False
         self._banner.set_busy(False)
         if error:
@@ -1475,9 +1506,11 @@ class SettingsWindow(QWidget):
             self._banner.sub.setStyleSheet(f"{T.css_font(13)} color: {T.AMBER};"
                                            " background: transparent;")
             return
-        self._obs_running.update(getattr(self, "_restart_target", {}))
+        self._obs_running.update(target)
         recording = self._collect()["recording"]
         self._pending = {k: recording[k] for k in ("quality", "fps")
                          if recording[k] != self._obs_running[k]}
+        self._config.set("recording", "profile_dirty", bool(self._pending))
+        self._config.save()
         self._banner_dismissed = False
         self._sync_banner()

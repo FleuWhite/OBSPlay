@@ -7,29 +7,31 @@ card, quick actions, the three most recent clips and the library meter.
 """
 from __future__ import annotations
 
-import ctypes
 import math
 import os
 import shutil
 import time
 
+from PyQt6 import sip
 from PyQt6.QtCore import (
-    Qt, QEasingCurve, QTimer, QPoint, QRect, QSize,
+    Qt, QEasingCurve, QTimer, QPoint, QPointF, QRect, QSize,
     QEvent, QRectF, QElapsedTimer, pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QPainter, QColor, QBrush, QPen, QPainterPath, QFont, QFontMetrics, QPixmap,
+    QAction, QPainter, QColor, QBrush, QPen, QPainterPath, QFont, QFontMetrics, QPixmap,
 )
 from PyQt6.QtWidgets import (
     QApplication, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QLabel, QMenu, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from modules.gallery import scanner as _scanner
+from core import winapi as _winapi
 from modules.gallery import thumbnailer as _thumbnailer
 from modules.gallery.dnd import drag_threshold, start_video_drag
 from modules.gallery.panel import (
-    _draw_image_glyph, _draw_preview_selection, show_tile_context_menu,
+    _draw_compress_arc, _draw_image_glyph, _draw_preview_selection,
+    show_tile_context_menu,
 )
 from ui import anim, glyphs, tokens as T, zoom
 from ui.backdrop import Backdrop as _Backdrop, IN_MS as _IN_MS, OUT_MS as _OUT_MS
@@ -52,83 +54,8 @@ _RISE_MS, _RISE_DY, _RISE_DELAY, _RISE_STAGGER = 700, 16, 100, 70
 # Win32
 # ---------------------------------------------------------------------------
 
-_GWL_EXSTYLE        = -20
-_WS_EX_LAYERED      = 0x00080000
-_WS_EX_TOOLWINDOW   = 0x00000080
-_WS_EX_NOACTIVATE   = 0x08000000
-_WS_EX_TRANSPARENT  = 0x00000020
-
-
 def _apply_flags(hwnd: int) -> None:
-    try:
-        ex = ctypes.windll.user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-        ex |= _WS_EX_LAYERED | _WS_EX_TOOLWINDOW
-        ctypes.windll.user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex)
-    except Exception:
-        pass
-
-
-_IDC_ARROW = 32512  # standard arrow cursor resource ID
-
-
-def _force_foreground(hwnd: int) -> int:
-    """Bring hwnd to foreground and force cursor visible.
-
-    Games call ShowCursor(False) N times (count goes to -N).  A single
-    ShowCursor(True) only brings it to -(N-1), leaving the cursor hidden.
-    We loop until the count is non-negative and return the number of extra
-    increments so they can be undone when the menu closes.
-    """
-    extra = 0
-    try:
-        u = ctypes.windll.user32
-        VK_MENU, KEYEVENTF_KEYUP = 0x12, 0x0002
-        u.keybd_event(VK_MENU, 0, 0, 0)
-        u.SetForegroundWindow(hwnd)
-        u.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
-        while u.ShowCursor(True) < 0:
-            extra += 1
-        # Set an explicit arrow shape — games often left SetCursor(NULL) as last call.
-        u.SetCursor(u.LoadCursorW(None, _IDC_ARROW))
-    except Exception:
-        pass
-    return extra
-
-
-def _restore_cursor(extra: int) -> None:
-    """Undo the extra ShowCursor(True) calls made when the menu was opened."""
-    if extra <= 0:
-        return
-    try:
-        u = ctypes.windll.user32
-        for _ in range(extra):
-            u.ShowCursor(False)
-    except Exception:
-        pass
-
-
-# ---------------------------------------------------------------------------
-# Compress progress arc helper (shared by strip thumbs and panel tiles)
-# ---------------------------------------------------------------------------
-
-def _draw_compress_arc(p: "QPainter", w: int, h: int, pct: int,
-                       radius: float = 10) -> None:
-    cx, cy, r = w / 2, h / 2, 15.0
-    p.setBrush(QBrush(QColor(12, 14, 17, 205)))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.drawRoundedRect(QRectF(0, 0, w, h), radius, radius)
-    ring = QRectF(cx - r - 18, cy - r, r * 2, r * 2)
-    p.setPen(QPen(T.white(26), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawEllipse(ring)
-    if pct > 0:
-        p.setPen(QPen(T.qc(T.LIME), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawArc(ring, 90 * 16, -int(pct / 100 * 360 * 16))
-    p.setFont(T.font(12, _W.Medium, mono=True))
-    p.setPen(T.qc(T.LIME))
-    label = f"{pct}%" if pct >= 0 else "…"
-    p.drawText(QRectF(ring.right() + 8, 0, w - ring.right() - 8, h),
-               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+    _winapi.apply_window_exstyle(hwnd, _winapi.WS_EX_LAYERED | _winapi.WS_EX_TOOLWINDOW)
 
 
 # ---------------------------------------------------------------------------
@@ -1023,7 +950,9 @@ class _LibraryMeter(QWidget):
 _STRIP_THUMB_W = 124
 _STRIP_THUMB_H = 70
 _STRIP_GAP     = 10
-_STRIP_N       = 3   # visible thumbnails
+_STRIP_COLS    = 3
+_STRIP_MAX_ROWS = 3
+_STRIP_N       = _STRIP_COLS * _STRIP_MAX_ROWS   # max visible thumbnails (3x3)
 _THUMB_R       = 10
 
 _STRIP_HOVER_MS = 400    # dwell before the preview takes over
@@ -1191,16 +1120,16 @@ class _StripThumb(QWidget):
         if self._frames and self._frames_for == path:
             self._scrub_timer.start()
             return
-        fn = getattr(_thumbnailer, "request_scrub_frames", None)
-        if fn is None:
-            return
-        fn(path, _STRIP_SCRUB_N,
-           lambda p, frames: self.frames_arrived.emit(p, frames))
+        _thumbnailer.request_scrub_frames(
+            path, _STRIP_SCRUB_N,
+            lambda p, frames: self.frames_arrived.emit(p, frames))
 
     def _on_frames(self, path: str, frames) -> None:
-        if not self._video or self._video.get("path", "") != path:
-            return                      # tile was reassigned while ffmpeg ran
-        self._frames     = list(frames or [])
+        if (not self._hovered or not self._video
+                or self._video.get("path", "") != path):
+            return                      # unhovered or reassigned while ffmpeg ran
+        self._frames     = [px for px in map(_thumbnailer.to_pixmap, frames or [])
+                            if px is not None]
         self._frames_for = path
         self._frame_i    = 0
         if self._hovered and self._frames:
@@ -1218,6 +1147,10 @@ class _StripThumb(QWidget):
         self._hover_timer.stop()
         self._scrub_timer.stop()
         self._frame_i = 0
+        # The strip is cached on disk; holding 8 decoded frames per tile for
+        # the whole session is not worth the instant re-hover.
+        self._frames = []
+        self._frames_for = ""
 
     def contextMenuEvent(self, e) -> None:
         if not self._video:
@@ -1339,6 +1272,75 @@ class _StripThumb(QWidget):
         p.end()
 
 
+class _TabLabel(QWidget):
+    """Subtle section-header tab ('RECENT' / 'STARRED') with animated hover."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, text: str, active: bool = False) -> None:
+        super().__init__()
+        self._text = text
+        self._active = active
+        self._down = False
+        self._hv = anim.Hover(self, _HOVER_MS)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._font = T.font(12, _W.DemiBold)
+        self._font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.9)
+        self._resize()
+
+    def _resize(self) -> None:
+        fm = QFontMetrics(self._font)
+        self.setFixedSize(fm.horizontalAdvance(self._text) + 4, 22)
+
+    def set_text(self, text: str) -> None:
+        if text != self._text:
+            self._text = text
+            self._resize()
+            self.update()
+
+    def set_active(self, active: bool) -> None:
+        if self._active != active:
+            self._active = active
+            self.update()
+
+    def enterEvent(self, _) -> None:
+        self._hv.to(1.0)
+
+    def leaveEvent(self, _) -> None:
+        self._hv.to(0.0)
+
+    def hideEvent(self, _) -> None:
+        self._down = False
+        self._hv.set(0.0)
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._down = True
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        was, self._down = self._down, False
+        if was and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setFont(self._font)
+        col = (T.qc(T.TEXT) if self._active
+               else _mix(T.qc(T.TEXT_FAINT), T.qc(T.TEXT_2), self._hv.v))
+        p.setPen(col)
+        p.drawText(QRectF(0, 0, self.width(), self.height() - 3),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._text)
+        if self._active:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(T.qc(T.LIME))
+            p.drawRoundedRect(QRectF(0, self.height() - 2, max(12.0, self.width() - 4), 2), 1, 1)
+        p.end()
+
+
 class _GalleryStrip(QWidget):
     def __init__(self) -> None:
         super().__init__()
@@ -1348,28 +1350,58 @@ class _GalleryStrip(QWidget):
         self._on_changed: callable = lambda action, v, new_path: None
         self._videos:  list[dict] = []
         self._preview_path: str | None = None
+        self._max_rows: int = 2
+        self._empty_text: str = ""
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(_STRIP_GAP)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
+        self._grid_wrap = QWidget()
+        self._grid_wrap.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        grid = QGridLayout(self._grid_wrap)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(_STRIP_GAP)
+        grid.setVerticalSpacing(10)
+
+        self._cells: list[QWidget] = []
         self._thumbs: list[_StripThumb] = []
         self._captions: list[QLabel] = []
-        for _ in range(_STRIP_N):
-            cell = QVBoxLayout()
-            # 7 px under the thumb at rest; the thumb widget's extra height
+        for idx in range(_STRIP_N):
+            cell_w = QWidget()
+            cell_w.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+            cell = QVBoxLayout(cell_w)
+            cell.setContentsMargins(0, 0, 0, 0)
+            # 6 px under the thumb at rest; the thumb widget's extra height
             # is headroom above it for the hover lift.
-            cell.setSpacing(7)
+            cell.setSpacing(6)
             t = _StripThumb(self._play, self._changed)
             cap = _label("", 12, T.TEXT, 500)
             cap.setFixedWidth(_STRIP_THUMB_W)
             cell.addWidget(t)
             cell.addWidget(cap)
-            lay.addLayout(cell)
+            r, c = divmod(idx, _STRIP_COLS)
+            grid.addWidget(cell_w, r, c)
+            self._cells.append(cell_w)
             self._thumbs.append(t)
             self._captions.append(cap)
-        lay.addStretch(1)
+        outer.addWidget(self._grid_wrap)
+
+        self._empty_lbl = _label("", 12, T.TEXT_FAINT)
+        self._empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_lbl.setFixedHeight(76)
+        self._empty_lbl.setVisible(False)
+        outer.addWidget(self._empty_lbl)
         self._refresh()
+
+    def set_max_rows(self, rows: int) -> None:
+        clamped = max(1, min(_STRIP_MAX_ROWS, int(rows)))
+        if clamped != self._max_rows:
+            self._max_rows = clamped
+            self._refresh()
+
+    def capacity(self) -> int:
+        return self._max_rows * _STRIP_COLS
 
     def set_callbacks(self, on_open, on_play, on_changed=None) -> None:
         self._on_open = on_open
@@ -1386,8 +1418,9 @@ class _GalleryStrip(QWidget):
         # into a misleading SHFileOperation error 32.
         return self._on_changed(action, video, new_path)
 
-    def set_videos(self, videos: list[dict]) -> None:
-        self._videos = videos
+    def set_videos(self, videos: list[dict], empty_text: str = "") -> None:
+        self._videos = list(videos[:self.capacity()])
+        self._empty_text = empty_text
         self._refresh()
         # Clear compress flags on reassigned thumbs; GalleryModule re-applies if needed
         for t in self._thumbs:
@@ -1398,10 +1431,20 @@ class _GalleryStrip(QWidget):
         self._on_play(video)
 
     def _refresh(self) -> None:
-        for i, t in enumerate(self._thumbs):
-            v = self._videos[i] if i < len(self._videos) else None
+        show_empty = bool(self._empty_text and not self._videos)
+        self._empty_lbl.setText(self._empty_text)
+        self._empty_lbl.setVisible(show_empty)
+        self._grid_wrap.setVisible(not show_empty)
+        if show_empty:
+            return
+
+        needed_rows = max(1, min(self._max_rows, (len(self._videos) + _STRIP_COLS - 1) // _STRIP_COLS))
+        visible_slots = needed_rows * _STRIP_COLS
+        for i, (cell_w, t, cap) in enumerate(zip(self._cells, self._thumbs, self._captions)):
+            shown = i < visible_slots
+            cell_w.setVisible(shown)
+            v = self._videos[i] if (shown and i < len(self._videos)) else None
             t.set_video(v)
-            cap = self._captions[i]
             text = _caption(v)
             fm = cap.fontMetrics()
             cap.setText(fm.elidedText(text, Qt.TextElideMode.ElideRight, _STRIP_THUMB_W))
@@ -1426,10 +1469,6 @@ class _GalleryStrip(QWidget):
                 t.set_compress(bool(norm and vp and norm == vp), pct)
             else:
                 t.set_compress(False, pct)
-
-    def refresh_thumbs(self) -> None:
-        for t in self._thumbs:
-            t.update()
 
 
 # ---------------------------------------------------------------------------
@@ -1482,9 +1521,9 @@ class _ReplayCard(_Card):
 
         self.on_btn = _PrimaryButton("Turn on Instant Replay")
         lay.addWidget(self.on_btn)
-        lay.addSpacing(10 - _BLEED)
 
-        self._hint = _label("", 12, T.TEXT_FAINT, extra="line-height: 140%;")
+        self._hint = _label("", 12, T.TEXT_FAINT,
+                            extra=f"line-height: 140%; padding-top: {10 - _BLEED}px;")
         self._hint.setWordWrap(True)
         lay.addWidget(self._hint)
 
@@ -1498,10 +1537,10 @@ class _ReplayCard(_Card):
         self._cap_val.setText(T.fmt_clock(kept_s))
         self._cap_max.setText(f"max {T.fmt_clock(max_s)}")
         self.bar.set_values(active, kept_s, max_s, animate)
-        self._hint.setText(
-            "Disabling throws the buffer away, so it needs a 1-second hold."
-            if active else
-            f"Keeps the last {T.fmt_clock(max_s)} in memory, ready to save.")
+        self._hint.setVisible(not active)
+        if not active:
+            self._hint.setText(
+                f"Keeps the last {T.fmt_clock(max_s)} in memory, ready to save.")
 
 
 class _RecordCard(_Card):
@@ -1536,6 +1575,920 @@ class _RecordCard(_Card):
             self.sub.setText(f"● {T.fmt_hms(elapsed)}")
             self.sub.setStyleSheet(f"color: {T.CORAL_TEXT}; background: transparent; {T.css_font(13, 500, mono=True)}")
         self.btn.set_text("Stop" if active else "Start")
+
+
+# ---------------------------------------------------------------------------
+# Audio mixer card + microphone device switcher & drift guard
+# ---------------------------------------------------------------------------
+
+def _mul_to_fader(mul: float) -> float:
+    return 0.0 if mul <= 0.0 else min(1.0, mul) ** (1.0 / 3.0)
+
+
+def _fader_to_mul(pos: float) -> float:
+    p = max(0.0, min(1.0, pos))
+    return p * p * p
+
+
+def _mul_to_meter(mul: float) -> float:
+    """Map linear peak amplitude to a 0..1 logarithmic VU meter (-60..0 dB)."""
+    if mul <= 1e-3:
+        return 0.0
+    db = 20.0 * math.log10(mul)
+    return max(0.0, min(1.0, (db + 60.0) / 60.0))
+
+
+def _fmt_db(muted: bool, mul: float, db: float) -> str:
+    if muted:
+        return "MUTED"
+    if mul <= 1e-5 or db <= -96.0:
+        return "-∞ dB"
+    if abs(db) < 0.05:
+        return "0.0 dB"
+    return f"{db:+.1f} dB" if db > 0.0 else f"{db:.1f} dB"
+
+
+def _short_device_name(name: str) -> str:
+    """Trim redundant Windows prefixes like 'Microphone (HyperX QuadCast)' -> 'HyperX QuadCast'."""
+    s = (name or "").strip()
+    if s.startswith("Microphone (") and s.endswith(")") and len(s) > 14:
+        return s[len("Microphone ("):-1].strip()
+    if s.startswith("Микрофон (") and s.endswith(")") and len(s) > 12:
+        return s[len("Микрофон ("):-1].strip()
+    return s or "Default"
+
+
+class _AudioMuteBtn(_Pressable):
+    def __init__(self, is_mic: bool) -> None:
+        super().__init__()
+        self._is_mic = is_mic
+        self._muted = False
+        self.setFixedSize(30, 30 + 2 * _BLEED)
+
+    def set_muted(self, muted: bool) -> None:
+        if self._muted != muted:
+            self._muted = muted
+            self.setToolTip("Unmute" if muted else "Mute")
+            self.update()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._motion(p)
+        body = self._body()
+        hv = self._hv.v
+        if self._muted:
+            bg = _mix(T.qc(T.CORAL, 34), T.qc(T.CORAL, 54), hv)
+            border = T.qc(T.CORAL, 115)
+            fg = T.qc(T.CORAL_TEXT)
+            glyph = "mic_off" if self._is_mic else "volume_off"
+        else:
+            bg = T.white(round(10 + 12 * hv))
+            border = T.white(round(18 + 20 * hv))
+            fg = _mix(T.qc(T.TEXT_2), T.qc(T.TEXT), hv)
+            glyph = "mic" if self._is_mic else "volume"
+        p.setPen(QPen(border, 1))
+        p.setBrush(bg)
+        p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), 9, 9)
+        s = 15
+        glyphs.draw(
+            p, glyph,
+            QRectF(body.x() + (body.width() - s) / 2,
+                   body.y() + (body.height() - s) / 2, s, s),
+            fg, 2.0,
+        )
+        p.end()
+
+
+class _AudioFader(QWidget):
+    """OBS cubic-curve volume fader with smooth hover/drag and wheel support."""
+
+    value_changed = pyqtSignal(float, float)   # mul, db (live UI readout)
+    committed     = pyqtSignal(float)          # mul (sent to OBS, throttled)
+
+    def __init__(self, is_mic: bool) -> None:
+        super().__init__()
+        self._is_mic = is_mic
+        self._pos = 1.0
+        self._muted = False
+        self._dragging = False
+        self._hv = anim.Hover(self, _HOVER_MS)
+        self._pending_mul: float | None = None
+        self._throttle = QTimer(self)
+        self._throttle.setSingleShot(True)
+        self._throttle.setInterval(35)
+        self._throttle.timeout.connect(self._flush_commit)
+        self.setFixedHeight(16)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+    def is_dragging(self) -> bool:
+        return self._dragging
+
+    def set_value(self, mul: float, muted: bool) -> None:
+        self._muted = muted
+        if not self._dragging:
+            self._pos = _mul_to_fader(mul)
+        self.update()
+
+    def set_muted(self, muted: bool) -> None:
+        if self._muted != muted:
+            self._muted = muted
+            self.update()
+
+    def _x_to_pos(self, x: float) -> float:
+        pad = 8.0
+        w = max(1.0, self.width() - 2 * pad)
+        return max(0.0, min(1.0, (x - pad) / w))
+
+    def _apply_pos(self, pos: float, immediate: bool = False) -> None:
+        self._pos = max(0.0, min(1.0, pos))
+        mul = _fader_to_mul(self._pos)
+        db = -100.0 if mul <= 1e-5 else 20.0 * math.log10(mul)
+        self.update()
+        self.value_changed.emit(mul, db)
+        self._pending_mul = mul
+        if immediate:
+            self._throttle.stop()
+            self._flush_commit()
+        elif not self._throttle.isActive():
+            self._throttle.start()
+
+    def _flush_commit(self) -> None:
+        if self._pending_mul is not None:
+            mul, self._pending_mul = self._pending_mul, None
+            self.committed.emit(mul)
+
+    def enterEvent(self, _) -> None:
+        self._hv.to(1.0)
+
+    def leaveEvent(self, _) -> None:
+        if not self._dragging:
+            self._hv.to(0.0)
+
+    def hideEvent(self, _) -> None:
+        self._dragging = False
+        self._throttle.stop()
+        self._pending_mul = None
+        self._hv.set(0.0)
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._apply_pos(self._x_to_pos(e.position().x()))
+
+    def mouseMoveEvent(self, e) -> None:
+        if self._dragging:
+            self._apply_pos(self._x_to_pos(e.position().x()))
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            self._apply_pos(self._x_to_pos(e.position().x()), immediate=True)
+            if not self.rect().contains(e.position().toPoint()):
+                self._hv.to(0.0)
+
+    def wheelEvent(self, e) -> None:
+        delta = e.angleDelta().y()
+        if delta:
+            step = 0.05 if delta > 0 else -0.05
+            self._apply_pos(self._pos + step, immediate=True)
+            e.accept()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pad = 8.0
+        cy = self.height() / 2.0
+        w = max(1.0, self.width() - 2 * pad)
+        track = QRectF(pad, cy - 2.0, w, 4.0)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(T.white(22))
+        p.drawRoundedRect(track, 2.0, 2.0)
+
+        fill_w = w * self._pos
+        if fill_w > 0.5:
+            if self._muted:
+                col = T.white(52)
+            elif self._is_mic:
+                col = T.qc(T.LIME)
+            else:
+                col = T.qc(T.TEXT_2)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(pad, cy - 2.0, fill_w, 4.0), 2.0, 2.0)
+
+        hx = pad + fill_w
+        r = 4.8 + 1.2 * (1.0 if self._dragging else self._hv.v)
+        p.setBrush(QColor(11, 13, 16, 170))
+        p.drawEllipse(QPointF(hx, cy), r + 1.4, r + 1.4)
+        p.setBrush(T.qc(T.TEXT_DIM) if self._muted else T.qc(T.TEXT))
+        p.drawEllipse(QPointF(hx, cy), r, r)
+        p.end()
+
+
+class _AudioLevelMeter(QWidget):
+    """Live OBS VU level bar (-60..0 dB) with instant attack and smooth decay."""
+
+    _DECAY_PER_S = 2.1
+    _PEAK_HOLD_S = 0.45
+    _PEAK_DECAY_PER_S = 1.1
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._level = 0.0        # displayed 0..1
+        self._peak = 0.0         # peak hold 0..1
+        self._peak_until = 0.0
+        self._muted = False
+        self.setFixedHeight(4)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+    def set_muted(self, muted: bool) -> None:
+        if self._muted != muted:
+            self._muted = muted
+            self.update()
+
+    def push_level(self, mul: float) -> None:
+        val = _mul_to_meter(mul)
+        if val >= self._level:
+            self._level = val
+            self.update()
+        now = time.monotonic()
+        if val >= self._peak:
+            self._peak = val
+            self._peak_until = now + self._PEAK_HOLD_S
+            self.update()
+
+    def reset(self) -> None:
+        if self._level > 0.0 or self._peak > 0.0:
+            self._level = 0.0
+            self._peak = 0.0
+            self.update()
+
+    def tick(self, dt: float) -> None:
+        changed = False
+        if self._level > 0.0:
+            self._level = max(0.0, self._level - self._DECAY_PER_S * dt)
+            changed = True
+        if self._peak > 0.0 and time.monotonic() >= self._peak_until:
+            self._peak = max(self._level, self._peak - self._PEAK_DECAY_PER_S * dt)
+            changed = True
+        if changed:
+            self.update()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pad = 8.0
+        w = max(1.0, self.width() - 2 * pad)
+        h = float(self.height())
+        track = QRectF(pad, 0.0, w, h)
+        clip = QPainterPath()
+        clip.addRoundedRect(track, h / 2.0, h / 2.0)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.fillPath(clip, T.white(14))
+
+        if self._level > 0.004:
+            p.save()
+            p.setClipPath(clip)
+            fill_w = w * self._level
+            if self._muted:
+                p.fillRect(QRectF(pad, 0.0, fill_w, h), T.white(68))
+            else:
+                # OBS-style zones in OBSPlay's palette:
+                # 0..70% (-60..-18 dB) lime, 70..88% (-18..-7 dB) amber, 88..100% coral
+                z1 = min(fill_w, w * 0.70)
+                if z1 > 0:
+                    p.fillRect(QRectF(pad, 0.0, z1, h), T.qc(T.LIME, 225))
+                if fill_w > w * 0.70:
+                    z2 = min(fill_w, w * 0.88) - w * 0.70
+                    if z2 > 0:
+                        p.fillRect(QRectF(pad + w * 0.70, 0.0, z2, h), T.qc(T.AMBER, 235))
+                if fill_w > w * 0.88:
+                    z3 = fill_w - w * 0.88
+                    if z3 > 0:
+                        p.fillRect(QRectF(pad + w * 0.88, 0.0, z3, h), T.qc(T.CORAL, 240))
+            p.restore()
+
+        if self._peak > 0.02:
+            px = pad + w * self._peak
+            col = (T.white(95) if self._muted
+                   else T.qc(T.CORAL if self._peak > 0.88
+                             else (T.AMBER if self._peak > 0.70 else T.LIME)))
+            p.fillRect(QRectF(px - 1.0, 0.0, 2.0, h), col)
+        p.end()
+
+
+class _MicDevicePill(_Pressable):
+    """Clickable microphone device selector living directly inside a Mic row."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._text = "Default"
+        self._warning = False
+        self._font = T.font(11.5, _W.Medium)
+        self.set_body_height(26)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(90)
+
+    def set_device(self, text: str, warning: bool = False, tooltip: str = "") -> None:
+        self._text = _short_device_name(text)
+        self._warning = warning
+        self.setToolTip(tooltip or f"Microphone device: {text}")
+        self.update()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._motion(p)
+        body = self._body()
+        hv = self._hv.v
+        if self._warning:
+            bg = _mix(T.qc(T.AMBER, 24), T.qc(T.AMBER, 42), hv)
+            border = T.qc(T.AMBER, 130)
+            fg = T.qc(T.AMBER)
+        else:
+            bg = T.white(round(9 + 12 * hv))
+            border = T.white(round(20 + 20 * hv))
+            fg = _mix(T.qc(T.TEXT_2), T.qc(T.TEXT), hv)
+        p.setPen(QPen(border, 1))
+        p.setBrush(bg)
+        p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+
+        cy = body.center().y()
+        glyphs.draw(p, "chevron_down", QRectF(body.right() - 18, cy - 6, 12, 12), fg, 2.0)
+
+        p.setFont(self._font)
+        p.setPen(fg)
+        text_r = QRectF(body.x() + 9, body.y(), max(10.0, body.width() - 30), body.height())
+        elided = QFontMetrics(self._font).elidedText(
+            self._text, Qt.TextElideMode.ElideRight, int(text_r.width()))
+        p.drawText(text_r, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+        p.end()
+
+
+class _LockMicBtn(_Pressable):
+    """Explicit Lock/Locked toggle for keeping OBS on the chosen microphone."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._locked = False
+        self._font = T.font(11, _W.DemiBold)
+        self.set_body_height(26)
+        self._sync_width()
+
+    def _label_text(self) -> str:
+        return "Locked" if self._locked else "Lock"
+
+    def _sync_width(self) -> None:
+        fm = QFontMetrics(self._font)
+        w = 8 + 12 + 5 + fm.horizontalAdvance(self._label_text()) + 9
+        self.setFixedWidth(w)
+
+    def set_locked(self, locked: bool, locked_name: str = "") -> None:
+        self._locked = locked
+        self._sync_width()
+        self.setToolTip(
+            f"Locked to {locked_name} — automatically switches OBS back if it changes. Click to unlock."
+            if locked and locked_name
+            else ("Locked — automatically restores this mic if OBS switches away. Click to unlock."
+                  if locked
+                  else "Lock this microphone so OBSPlay switches OBS back if Windows changes it")
+        )
+        self.update()
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._motion(p)
+        body = self._body()
+        hv = self._hv.v
+        if self._locked:
+            bg = _mix(T.qc(T.LIME, 26), T.qc(T.LIME, 44), hv)
+            border = T.qc(T.LIME, 115)
+            fg = T.qc(T.LIME)
+            glyph = "lock"
+        else:
+            bg = T.white(round(9 + 12 * hv))
+            border = T.white(round(20 + 20 * hv))
+            fg = _mix(T.qc(T.TEXT_DIM), T.qc(T.TEXT), hv)
+            glyph = "unlock"
+        p.setPen(QPen(border, 1))
+        p.setBrush(bg)
+        p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        cy = body.center().y()
+        glyphs.draw(p, glyph, QRectF(body.x() + 8, cy - 6, 12, 12), fg, 2.0)
+        p.setFont(self._font)
+        p.setPen(fg)
+        p.drawText(
+            QRectF(body.x() + 24, body.y(), body.width() - 31, body.height()),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self._label_text(),
+        )
+        p.end()
+
+
+class _AmberMiniBtn(_Pressable):
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self._text = text
+        self._font = T.font(11, _W.DemiBold)
+        fm = QFontMetrics(self._font)
+        self.setFixedSize(fm.horizontalAdvance(text) + 18, 22 + 2 * _BLEED)
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._motion(p)
+        body = self._body()
+        bg = _mix(T.qc(T.AMBER), T.qc(T.AMBER).lighter(112), self._hv.v)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(body, 6, 6)
+        p.setFont(self._font)
+        p.setPen(T.qc(T.ON_AMBER))
+        p.drawText(body, Qt.AlignmentFlag.AlignCenter, self._text)
+        p.end()
+
+
+class _MicAlertBanner(QWidget):
+    restore_clicked = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(9, 5, 7, 5)
+        lay.setSpacing(8)
+        self._lbl = _label("", 11, T.AMBER_TEXT, 500)
+        self._lbl.setWordWrap(True)
+        lay.addWidget(self._lbl, 1)
+        self._restore = _AmberMiniBtn("Restore")
+        self._restore.clicked.connect(self.restore_clicked.emit)
+        lay.addWidget(self._restore)
+        self.setVisible(False)
+
+    def set_alert(self, message: str, can_restore: bool) -> None:
+        self._lbl.setText(message)
+        self._restore.setVisible(can_restore)
+        self.setVisible(bool(message))
+
+    def paintEvent(self, _) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(T.qc(T.AMBER, 95), 1))
+        p.setBrush(T.qc(T.AMBER, 22))
+        p.drawRoundedRect(r, 8, 8)
+        p.end()
+
+
+class _AudioRow(QWidget):
+    """One OBS audio channel: mute button, volume fader, live VU level meter,
+    and (for microphone inputs) its own inline device picker + Lock control."""
+
+    def __init__(
+        self,
+        item: dict,
+        on_mute,
+        on_volume,
+        on_select_device=None,
+        on_toggle_lock=None,
+        on_restore_mic=None,
+    ) -> None:
+        super().__init__()
+        self.input_name = item["name"]
+        self._item = dict(item)
+        self._is_mic = bool(item.get("is_mic"))
+        self._muted = bool(item.get("muted"))
+        self._mul = float(item.get("volume_mul", 1.0))
+        self._db = float(item.get("volume_db", 0.0))
+        self._on_mute = on_mute
+        self._on_volume = on_volume
+        self._on_select_device = on_select_device or (lambda n, i, dn: None)
+        self._on_toggle_lock = on_toggle_lock or (lambda n, i, dn: None)
+        self._on_restore_mic = on_restore_mic or (lambda: None)
+        self._pinned_cfg: dict = {}
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+        outer = QVBoxLayout(self)
+        if self._is_mic:
+            outer.setContentsMargins(10, 9, 10, 9)
+            outer.setSpacing(8)
+        else:
+            outer.setContentsMargins(10, 2, 10, 2)
+            outer.setSpacing(0)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(10)
+
+        self._mute_btn = _AudioMuteBtn(self._is_mic)
+        self._mute_btn.clicked.connect(self._toggle_mute)
+        top_row.addWidget(self._mute_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(2)
+
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(6)
+        self._name_lbl = _label(item.get("label") or self.input_name, 12, T.TEXT, 500)
+        self._name_lbl.setToolTip(self.input_name)
+        hdr.addWidget(self._name_lbl, 1)
+        self._db_lbl = _label("", 11, T.TEXT_DIM, 500, mono=True)
+        hdr.addWidget(self._db_lbl)
+        col.addLayout(hdr)
+
+        self._fader = _AudioFader(self._is_mic)
+        self._fader.value_changed.connect(self._on_fader_preview)
+        self._fader.committed.connect(lambda m: self._on_volume(self.input_name, m))
+        col.addWidget(self._fader)
+
+        self._meter = _AudioLevelMeter()
+        col.addWidget(self._meter)
+        top_row.addLayout(col, 1)
+        outer.addLayout(top_row)
+
+        self._mic_pill: _MicDevicePill | None = None
+        self._lock_btn: _LockMicBtn | None = None
+        self._alert: _MicAlertBanner | None = None
+        if self._is_mic:
+            dev_row = QHBoxLayout()
+            dev_row.setContentsMargins(0, 0, 0, 0)
+            dev_row.setSpacing(6)
+            self._mic_pill = _MicDevicePill()
+            self._mic_pill.clicked.connect(self._open_mic_menu)
+            dev_row.addWidget(self._mic_pill, 1)
+            self._lock_btn = _LockMicBtn()
+            self._lock_btn.clicked.connect(self._click_lock)
+            dev_row.addWidget(self._lock_btn)
+            outer.addLayout(dev_row)
+
+            self._alert = _MicAlertBanner()
+            self._alert.restore_clicked.connect(lambda: self._on_restore_mic())
+            outer.addWidget(self._alert)
+
+        self.apply_item(item, {})
+
+    def paintEvent(self, _) -> None:
+        if not self._is_mic:
+            return
+        # Subtle container visually ties the device picker & lock strictly to Mic.
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(T.white(14), 1))
+        p.setBrush(T.white(6))
+        p.drawRoundedRect(r, 12, 12)
+        p.end()
+
+    def _toggle_mute(self) -> None:
+        self._muted = not self._muted
+        self._sync_labels()
+        self._mute_btn.set_muted(self._muted)
+        self._fader.set_muted(self._muted)
+        self._meter.set_muted(self._muted)
+        self._on_mute(self.input_name, self._muted)
+
+    def _on_fader_preview(self, mul: float, db: float) -> None:
+        self._mul = mul
+        self._db = db
+        self._sync_labels()
+
+    def apply_item(self, item: dict, pinned_cfg: dict) -> None:
+        self._item = dict(item)
+        self._pinned_cfg = dict(pinned_cfg or {})
+        self.apply_state(
+            bool(item.get("muted")),
+            float(item.get("volume_mul", 1.0)),
+            float(item.get("volume_db", 0.0)),
+        )
+        if self._is_mic:
+            self._refresh_mic_controls()
+
+    def apply_state(self, muted: bool, mul: float, db: float) -> None:
+        self._muted = muted
+        if not self._fader.is_dragging():
+            self._mul = mul
+            self._db = db
+        self._mute_btn.set_muted(muted)
+        self._fader.set_value(self._mul, muted)
+        self._meter.set_muted(muted)
+        self._sync_labels()
+
+    def apply_mute(self, muted: bool) -> None:
+        self._muted = muted
+        self._mute_btn.set_muted(muted)
+        self._fader.set_muted(muted)
+        self._meter.set_muted(muted)
+        self._sync_labels()
+
+    def apply_volume(self, mul: float, db: float) -> None:
+        if self._fader.is_dragging():
+            return
+        self._mul = mul
+        self._db = db
+        self._fader.set_value(mul, self._muted)
+        self._sync_labels()
+
+    def push_level(self, mul: float) -> None:
+        self._meter.push_level(mul)
+
+    def tick_meter(self, dt: float) -> None:
+        self._meter.tick(dt)
+
+    def reset_meter(self) -> None:
+        self._meter.reset()
+
+    def _sync_labels(self) -> None:
+        name_col = T.TEXT_FAINT if self._muted else T.TEXT
+        self._name_lbl.setStyleSheet(
+            f"color: {name_col}; background: transparent; {T.css_font(12, 500)}")
+        db_col = T.CORAL_TEXT if self._muted else T.TEXT_DIM
+        self._db_lbl.setText(_fmt_db(self._muted, self._mul, self._db))
+        self._db_lbl.setStyleSheet(
+            f"color: {db_col}; background: transparent; {T.css_font(11, 500, mono=True)}")
+
+    def _is_locked_for_this_row(self) -> bool:
+        pinned_id = self._pinned_cfg.get("pinned_mic_id", "")
+        if not pinned_id:
+            return False
+        pinned_input = self._pinned_cfg.get("pinned_mic_input", "")
+        return (not pinned_input) or (pinned_input == self.input_name)
+
+    def _refresh_mic_controls(self) -> None:
+        if self._mic_pill is None or self._lock_btn is None or self._alert is None:
+            return
+        cur_id = self._item.get("device_id", "")
+        cur_name = self._item.get("device_name", "") or "Default"
+        devices = self._item.get("devices") or []
+        locked = self._is_locked_for_this_row()
+        pinned_id = self._pinned_cfg.get("pinned_mic_id", "") if locked else ""
+        pinned_name = (self._pinned_cfg.get("pinned_mic_name", "") or pinned_id) if locked else ""
+        drifted = locked and (cur_id != pinned_id)
+        can_restore = drifted and any(
+            d.get("id") == pinned_id and d.get("enabled", True) for d in devices
+        )
+
+        self._mic_pill.set_device(
+            cur_name,
+            warning=drifted,
+            tooltip=f"{self.input_name} device: {cur_name}",
+        )
+        self._lock_btn.set_locked(locked, _short_device_name(pinned_name) if locked else "")
+
+        if drifted:
+            short_pin = _short_device_name(pinned_name)
+            if can_restore:
+                self._alert.set_alert(f"OBS switched mic · locked: {short_pin}", True)
+            else:
+                self._alert.set_alert(f"{short_pin} offline · using {_short_device_name(cur_name)}", False)
+        else:
+            self._alert.set_alert("", False)
+
+    def _click_lock(self) -> None:
+        self._on_toggle_lock(
+            self.input_name,
+            self._item.get("device_id", ""),
+            self._item.get("device_name", ""),
+        )
+
+    def _open_mic_menu(self) -> None:
+        devices = self._item.get("devices") or []
+        if not devices or self._mic_pill is None:
+            return
+        cur_id = self._item.get("device_id", "")
+        locked = self._is_locked_for_this_row()
+        pinned_id = self._pinned_cfg.get("pinned_mic_id", "") if locked else ""
+
+        # Parented to the window, not the row: an OBS input update while the
+        # menu is open rebuilds the rows, and a row deleted inside exec()
+        # would take its own menu down with it.
+        host = self.window()
+        menu = QMenu(host)
+        menu.setStyleSheet(f"""
+            QMenu {{
+                background: {T.SURFACE_2};
+                border: 1px solid rgba(255,255,255,28);
+                border-radius: 10px;
+                padding: 5px;
+                color: {T.TEXT};
+                {T.css_font(12, 500)}
+            }}
+            QMenu::item {{
+                padding: 7px 14px 7px 10px;
+                border-radius: 6px;
+            }}
+            QMenu::item:selected {{
+                background: rgba(198,244,50,24);
+                color: {T.TEXT};
+            }}
+            QMenu::item:disabled {{
+                color: {T.TEXT_FAINT};
+            }}
+            QMenu::separator {{
+                height: 1px;
+                background: rgba(255,255,255,18);
+                margin: 5px 8px;
+            }}
+        """)
+
+        for dev in devices:
+            dev_id = dev.get("id", "")
+            dev_name = dev.get("name", "") or dev_id
+            enabled = bool(dev.get("enabled", True))
+            prefix = "✓  " if dev_id == cur_id else "    "
+            suffix = "  (locked)" if pinned_id and dev_id == pinned_id else ""
+            if not enabled:
+                suffix += "  [offline]"
+            act = QAction(f"{prefix}{dev_name}{suffix}", menu)
+            act.setEnabled(enabled)
+            act.triggered.connect(
+                lambda _=False, n=self.input_name, i=dev_id, dn=dev_name:
+                    self._on_select_device(n, i, dn)
+            )
+            menu.addAction(act)
+
+        menu.addSeparator()
+        lock_label = ("✓  Auto-restore if OBS switches mic"
+                      if locked else "    Auto-restore if OBS switches mic")
+        lock_act = QAction(lock_label, menu)
+        lock_act.triggered.connect(lambda _=False: self._click_lock())
+        menu.addAction(lock_act)
+
+        setter = getattr(host, "set_modal_active", None)
+        if callable(setter):
+            setter(True)
+        try:
+            pos = self._mic_pill.mapToGlobal(QPoint(0, self._mic_pill.height() + 4))
+            menu.exec(pos)
+        finally:
+            menu.deleteLater()
+            if not sip.isdeleted(host):
+                if callable(setter):
+                    setter(False)
+                if host.isVisible():
+                    host.activateWindow()
+                    host.setFocus()
+
+
+class _AudioCard(_Card):
+    """OBS Audio mixer card: per-source mute, volume fader, live VU level bar,
+    and inline device picker + auto-restore lock on microphone rows."""
+
+    _MAX_SCROLL_H = 340
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._on_mute = lambda name, muted: None
+        self._on_volume = lambda name, mul: None
+        self._on_select_device = lambda name, dev_id, dev_name: None
+        self._on_toggle_pin = lambda name, dev_id, dev_name: None
+        self._on_restore_mic = lambda: None
+
+        self._inputs: list[dict] = []
+        self._rows: dict[str, _AudioRow] = {}
+        self._row_order: tuple[str, ...] = ()
+        self._pinned_cfg: dict = {}
+        self._connected = False
+        self._last_tick = time.monotonic()
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 15, 18, 15)
+        lay.setSpacing(10)
+
+        lay.addWidget(_label("Audio", 14, T.TEXT, 600))
+
+        self._rows_box = QWidget()
+        self._rows_box.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._rows_lay = QVBoxLayout(self._rows_box)
+        self._rows_lay.setContentsMargins(0, 0, 0, 0)
+        self._rows_lay.setSpacing(8)
+
+        self._rows_scroll = QScrollArea()
+        self._rows_scroll.setWidget(self._rows_box)
+        self._rows_scroll.setWidgetResizable(True)
+        self._rows_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._rows_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._rows_scroll.setStyleSheet("""
+            QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }
+            QScrollBar:vertical { background: transparent; width: 5px; margin: 0; }
+            QScrollBar::handle:vertical { background: rgba(255,255,255,36);
+                border-radius: 2px; min-height: 20px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+        """)
+        self._rows_scroll.setVisible(False)
+        lay.addWidget(self._rows_scroll)
+
+        self._empty = _label("Waiting for OBS audio…", 12, T.TEXT_FAINT)
+        lay.addWidget(self._empty)
+
+    def set_handlers(
+        self,
+        on_mute=None,
+        on_volume=None,
+        on_select_device=None,
+        on_toggle_pin=None,
+        on_restore_mic=None,
+    ) -> None:
+        if on_mute:
+            self._on_mute = on_mute
+        if on_volume:
+            self._on_volume = on_volume
+        if on_select_device:
+            self._on_select_device = on_select_device
+        if on_toggle_pin:
+            self._on_toggle_pin = on_toggle_pin
+        if on_restore_mic:
+            self._on_restore_mic = on_restore_mic
+        for row in self._rows.values():
+            row._on_mute = self._on_mute
+            row._on_volume = self._on_volume
+            row._on_select_device = self._on_select_device
+            row._on_toggle_lock = self._on_toggle_pin
+            row._on_restore_mic = self._on_restore_mic
+
+    def set_connected(self, connected: bool) -> None:
+        self._connected = connected
+        if not connected:
+            self.reset_meters()
+            self._empty.setText("Waiting for OBS audio…")
+            if not self._rows:
+                self._empty.setVisible(True)
+                self._rows_scroll.setVisible(False)
+
+    def set_inputs(self, inputs: list[dict], pinned_cfg: dict | None = None) -> None:
+        self._inputs = list(inputs or [])
+        if pinned_cfg is not None:
+            self._pinned_cfg = dict(pinned_cfg)
+
+        order = tuple((i["name"], bool(i.get("is_mic"))) for i in self._inputs)
+        if order != self._row_order:
+            for row in self._rows.values():
+                self._rows_lay.removeWidget(row)
+                row.deleteLater()
+            self._rows.clear()
+            for item in self._inputs:
+                row = _AudioRow(
+                    item,
+                    self._on_mute,
+                    self._on_volume,
+                    on_select_device=self._on_select_device,
+                    on_toggle_lock=self._on_toggle_pin,
+                    on_restore_mic=self._on_restore_mic,
+                )
+                row.apply_item(item, self._pinned_cfg)
+                self._rows_lay.addWidget(row)
+                self._rows[item["name"]] = row
+            self._row_order = order
+        else:
+            for item in self._inputs:
+                row = self._rows.get(item["name"])
+                if row is not None:
+                    row.apply_item(item, self._pinned_cfg)
+
+        if self._inputs:
+            self._rows_lay.activate()
+            content_h = self._rows_box.sizeHint().height()
+            self._rows_scroll.setFixedHeight(min(self._MAX_SCROLL_H, max(44, content_h)))
+            self._rows_scroll.setVisible(True)
+            self._empty.setVisible(False)
+        else:
+            self._rows_scroll.setVisible(False)
+            self._empty.setText("No audio sources in OBS" if self._connected else "Waiting for OBS audio…")
+            self._empty.setVisible(True)
+
+    def update_mute(self, input_name: str, muted: bool) -> None:
+        row = self._rows.get(input_name)
+        if row is not None:
+            row.apply_mute(muted)
+
+    def update_volume(self, input_name: str, volume_mul: float, volume_db: float) -> None:
+        row = self._rows.get(input_name)
+        if row is not None:
+            row.apply_volume(volume_mul, volume_db)
+
+    def update_levels(self, levels: dict[str, float]) -> None:
+        for name, peak in levels.items():
+            row = self._rows.get(name)
+            if row is not None:
+                row.push_level(peak)
+
+    def tick_meters(self) -> None:
+        now = time.monotonic()
+        dt = min(0.1, max(0.0, now - self._last_tick))
+        self._last_tick = now
+        for row in self._rows.values():
+            row.tick_meter(dt)
+
+    def reset_meters(self) -> None:
+        self._last_tick = time.monotonic()
+        for row in self._rows.values():
+            row.reset_meter()
 
 
 # ---------------------------------------------------------------------------
@@ -1583,6 +2536,12 @@ class QuickMenuWidget(QWidget):
         self._linked_companions: list = []  # also closed when menu closes
         self._cursor_extra: int = 0         # ShowCursor(True) calls to undo on close
         self._drag_active: bool = False     # suspends autoclose while a DnD is in flight
+        self._modal_depth: int = 0          # suspends autoclose while a popup menu is open
+        self._all_videos: list = []
+        self._clip_filter: str = "recent"   # "recent" | "starred"
+        self._is_starred = lambda path: False
+        self._on_show_cbs: list = []
+        self._on_hide_cbs: list = []
         self._backdrop = _Backdrop(self.hide_menu)
         self._t0 = time.monotonic()
 
@@ -1702,12 +2661,22 @@ class QuickMenuWidget(QWidget):
         bl.addWidget(actions)
         bl.addSpacing(14 - _BLEED)
 
+        self._audio = _AudioCard()
+        bl.addWidget(self._audio)
+        bl.addSpacing(14)
+
         recent = QWidget()
         rl = QVBoxLayout(recent)
         rl.setContentsMargins(0, 4, 0, 0)
         rl.setSpacing(10 - _STRIP_LIFT)     # the thumbs keep lift headroom on top
         rh = QHBoxLayout()
-        rh.addWidget(_label("RECENT", 12, T.TEXT_DIM, 600, extra="letter-spacing: 1px;"))
+        rh.setSpacing(14)
+        self._tab_recent = _TabLabel("RECENT", active=True)
+        self._tab_recent.clicked.connect(lambda: self._set_clip_filter("recent"))
+        rh.addWidget(self._tab_recent)
+        self._tab_starred = _TabLabel("STARRED", active=False)
+        self._tab_starred.clicked.connect(lambda: self._set_clip_filter("starred"))
+        rh.addWidget(self._tab_starred)
         rh.addStretch(1)
         self._all_link = _ClickLabel("All clips  →")
         self._all_link.clicked.connect(lambda: self._cb_gallery())
@@ -1736,7 +2705,7 @@ class QuickMenuWidget(QWidget):
         root.addWidget(foot)
         self._footer = foot
 
-        self._reveal_targets = [self._replay, self._record, actions, recent, foot]
+        self._reveal_targets = [self._replay, self._record, actions, self._audio, recent, foot]
 
     # ── actions ──────────────────────────────────────────────────────────────
 
@@ -1756,18 +2725,12 @@ class QuickMenuWidget(QWidget):
         # Menu currently has foreground (user just clicked).  Grant ASFW_ANY so
         # the explorer.exe that OBS spawns can take foreground itself —
         # otherwise it opens behind whatever was visible before the menu.
-        try:
-            ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)
-        except Exception:
-            pass
+        _winapi.allow_set_foreground()
         self._cb_open_rec()
         self.hide_menu()
 
     def _open_settings(self) -> None:
-        try:
-            ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)
-        except Exception:
-            pass
+        _winapi.allow_set_foreground()
         self.hide_menu()
         self._cb_settings()
 
@@ -1797,12 +2760,17 @@ class QuickMenuWidget(QWidget):
         self._visible_target  = True
         self._autoclose_armed = False
 
-        # Refresh gallery strip with latest data before showing
-        cb = getattr(self, "_on_show_cb", None)
-        if cb:
-            cb()
-
         shown, hidden, h = self._positions()
+        self._gallery_strip.set_max_rows(3 if h >= 1220 else (2 if h >= 920 else 1))
+
+        # Refresh gallery strip & audio mixer with latest data before showing
+        for cb in list(self._on_show_cbs):
+            try:
+                cb()
+            except Exception as exc:
+                print(f"[QuickMenu] on-show callback failed: {exc}")
+        self._apply_clip_strip()
+
         self._end_reveal()          # re-opened mid slide-out: settle the last one
         self.setFixedHeight(h)
         self.move(hidden)
@@ -1817,25 +2785,36 @@ class QuickMenuWidget(QWidget):
         # The backdrop intercepts WM_SETCURSOR for the whole screen so the
         # cursor is visible everywhere, not just over the panel.
         self._backdrop.show_on(self._get_screen().geometry())
-        self._slide(hidden, shown, _IN_MS)
+        # Focus-loss autoclose arms once the slide-in has landed.
+        self._slide(hidden, shown, _IN_MS, on_done=self._arm_autoclose)
         self.raise_()  # ensure menu panel is above the backdrop
-        self._cursor_extra = _force_foreground(int(self.winId()))
+        self._cursor_extra = _winapi.force_foreground(int(self.winId()))
         self._frame.start()
-        QTimer.singleShot(_IN_MS + 50, self._arm_autoclose)
 
-    def set_on_show(self, cb) -> None:
-        self._on_show_cb = cb
+    def add_on_show(self, cb) -> None:
+        if cb not in self._on_show_cbs:
+            self._on_show_cbs.append(cb)
+
+    def add_on_hide(self, cb) -> None:
+        if cb not in self._on_hide_cbs:
+            self._on_hide_cbs.append(cb)
 
     def hide_menu(self, force: bool = False) -> None:
         if not self._visible_target:
             return
         self._visible_target  = False
         self._autoclose_armed = False
+        self._modal_depth     = 0
+        for cb in list(self._on_hide_cbs):
+            try:
+                cb()
+            except Exception as exc:
+                print(f"[QuickMenu] on-hide callback failed: {exc}")
         # A hold in progress must not finish after the menu is gone
         self._replay.hold_btn.cancel()
         self._focus_poll.stop()
         self._backdrop.dismiss()
-        _restore_cursor(self._cursor_extra)
+        _winapi.restore_cursor(self._cursor_extra)
         self._cursor_extra = 0
 
         for w in self._linked_companions:
@@ -1859,6 +2838,7 @@ class QuickMenuWidget(QWidget):
             self._tick.stop()       # labels are refreshed again on show
             self._end_reveal()
             self._replay.bar.settle()
+            self._audio.reset_meters()
             self.hide()
 
     def _slide(self, start: QPoint, end: QPoint, ms: int, on_done=None) -> None:
@@ -1908,8 +2888,11 @@ class QuickMenuWidget(QWidget):
                 return True
         return False
 
+    def _autoclose_suspended(self) -> bool:
+        return self._drag_active or self._modal_depth > 0
+
     def _poll_focus(self) -> None:
-        if self._visible_target and self._autoclose_armed and not self._drag_active:
+        if self._visible_target and self._autoclose_armed and not self._autoclose_suspended():
             if not self.isActiveWindow() and not self._companion_active():
                 if not self._any_companion_busy():
                     self.hide_menu()
@@ -1917,7 +2900,7 @@ class QuickMenuWidget(QWidget):
     def changeEvent(self, event) -> None:
         if (event.type() == QEvent.Type.WindowDeactivate
                 and self._visible_target and self._autoclose_armed
-                and not self._drag_active
+                and not self._autoclose_suspended()
                 and not self._companion_active()
                 and not self._any_companion_busy()):
             self.hide_menu()
@@ -1932,6 +2915,11 @@ class QuickMenuWidget(QWidget):
         self._drag_active = active
         self._backdrop.set_passthrough(active)
 
+    def set_modal_active(self, active: bool) -> None:
+        """Suspend focus-loss autoclose while a popup menu (e.g. mic device
+        picker or tile context menu) is open above the quick menu."""
+        self._modal_depth = max(0, self._modal_depth + (1 if active else -1))
+
     # ── public setters ───────────────────────────────────────────────────────
 
     def update_monitor(self, monitor: int) -> None:
@@ -1941,9 +2929,61 @@ class QuickMenuWidget(QWidget):
         self._cb_gallery = on_open
         self._gallery_strip.set_callbacks(on_open, on_play, on_changed)
 
+    def set_star_checker(self, is_starred) -> None:
+        self._is_starred = is_starred or (lambda _p: False)
+        self._apply_clip_strip()
+
+    def set_audio_handlers(
+        self,
+        on_mute=None,
+        on_volume=None,
+        on_select_device=None,
+        on_toggle_pin=None,
+        on_restore_mic=None,
+    ) -> None:
+        self._audio.set_handlers(
+            on_mute=on_mute,
+            on_volume=on_volume,
+            on_select_device=on_select_device,
+            on_toggle_pin=on_toggle_pin,
+            on_restore_mic=on_restore_mic,
+        )
+
+    def set_audio_inputs(self, inputs: list[dict], pinned_cfg: dict | None = None) -> None:
+        self._audio.set_inputs(inputs, pinned_cfg)
+
+    def update_audio_mute(self, input_name: str, muted: bool) -> None:
+        self._audio.update_mute(input_name, muted)
+
+    def update_audio_volume(self, input_name: str, volume_mul: float, volume_db: float) -> None:
+        self._audio.update_volume(input_name, volume_mul, volume_db)
+
+    def update_audio_levels(self, levels: dict) -> None:
+        self._audio.update_levels(levels)
+
+    def _set_clip_filter(self, mode: str) -> None:
+        if mode == self._clip_filter:
+            return
+        self._clip_filter = mode
+        self._tab_recent.set_active(mode == "recent")
+        self._tab_starred.set_active(mode == "starred")
+        self._apply_clip_strip()
+
+    def _apply_clip_strip(self) -> None:
+        starred = [
+            v for v in self._all_videos
+            if not v.get("pending") and self._is_starred(v.get("path", ""))
+        ]
+        self._tab_starred.set_text(f"STARRED · {len(starred)}" if starred else "STARRED")
+        if self._clip_filter == "starred":
+            self._gallery_strip.set_videos(starred, empty_text="No starred clips yet")
+        else:
+            self._gallery_strip.set_videos(self._all_videos, empty_text="")
+
     def update_gallery_videos(self, videos: list) -> None:
-        self._gallery_strip.set_videos(videos[:_STRIP_N])
-        real = [v for v in videos if not v.get("pending")]
+        self._all_videos = list(videos or [])
+        self._apply_clip_strip()
+        real = [v for v in self._all_videos if not v.get("pending")]
         self._all_link.setText(f"All {len(real)} clips  →" if real else "Gallery  →")
         clips = sum(int(v.get("size_bytes", 0) or 0) for v in real)
         free, drive = 0, ""
@@ -1981,6 +3021,7 @@ class QuickMenuWidget(QWidget):
         self._status_dot.set_on(connected)
         self._status_lbl.setText("OBS connected · profile OBSPlay" if connected
                                  else "Waiting for OBS")
+        self._audio.set_connected(connected)
 
     # ── state ────────────────────────────────────────────────────────────────
 
@@ -2044,6 +3085,7 @@ class QuickMenuWidget(QWidget):
             self._replay.chip.update()
         if self._rec_active and not self._rec_paused:
             self._record.dot.update()
+        self._audio.tick_meters()
 
     # ── paint ────────────────────────────────────────────────────────────────
 

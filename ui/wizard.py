@@ -22,10 +22,10 @@ import os
 import time
 
 from PyQt6.QtCore import QEasingCurve, QPointF, QRectF, QSize, Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QAbstractButton, QButtonGroup, QCheckBox, QDialog, QFileDialog,
-    QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QSizePolicy, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
 )
 
@@ -66,17 +66,13 @@ QLabel#cardTitle {{
     color: {T.TEXT};
     {T.css_font(14, 600)}
 }}
-QLabel#cardBody {{
-    color: {T.TEXT_DIM};
-    {T.css_font(12)}
-}}
 QLabel#cardWarn {{
     color: {T.AMBER_TEXT};
     {T.css_font(12)}
 }}
 QLabel#mono {{
     color: {T.TEXT_FAINT};
-    {T.css_font(11.5, mono=True)}
+    {T.css_font(12, mono=True)}
 }}
 QLabel#note {{
     background: rgba(255,255,255,6);
@@ -108,7 +104,7 @@ QPushButton#ghost:hover {{
 QPushButton#ghost:disabled {{ color: {T.TEXT_FAINT}; }}
 QPushButton:focus, QPushButton#ghost:focus {{ border-color: rgba(198,244,50,140); }}
 QPushButton#primary:focus {{ border: 2px solid rgba(255,255,255,200); }}
-QPushButton#small {{ padding: 7px 14px; font-size: 12.5px; }}
+QPushButton#small {{ padding: 7px 14px; font-size: 12px; }}
 QLineEdit:disabled {{ color: {T.TEXT_FAINT}; }}
 QCheckBox:disabled {{ color: {T.TEXT_FAINT}; }}
 QCheckBox::indicator:focus {{ border-color: rgba(198,244,50,160); }}
@@ -124,8 +120,8 @@ class _SetupWorker(QThread):
     finished_ok = pyqtSignal(dict)
     failed = pyqtSignal(str)
 
-    def __init__(self, recordings_dir: str, quality: str, replay_seconds: int) -> None:
-        super().__init__()
+    def __init__(self, recordings_dir: str, quality: str, replay_seconds: int, parent=None) -> None:
+        super().__init__(parent)
         self._recordings_dir = recordings_dir
         self._quality = quality
         self._replay_seconds = replay_seconds
@@ -476,16 +472,6 @@ class _ActivityBar(QWidget):
         p.end()
 
 
-def _glyph_icon(name: str, color: str, px: int = 16) -> QIcon:
-    pm = QPixmap(px * 2, px * 2)
-    pm.setDevicePixelRatio(2.0)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    glyphs.draw(p, name, QRectF(0, 0, px, px), T.qc(color), 2.0)
-    p.end()
-    return QIcon(pm)
-
-
 def _section(text: str) -> QLabel:
     label = QLabel(text)
     label.setObjectName("section")
@@ -508,7 +494,6 @@ class SetupWizard(QDialog):
 
         self.result_info: dict = {}
         self._worker: _SetupWorker | None = None
-        self._found_obs = False
 
         self._entrance: list[QWidget] = []
         self._entrance_tween: anim.Tween | None = None
@@ -556,9 +541,11 @@ class SetupWizard(QDialog):
         otext.setContentsMargins(0, 0, 0, 0)
         otext.setSpacing(3)
         self._obs_heading = QLabel()
+        self._obs_heading.setTextFormat(Qt.TextFormat.PlainText)
         self._obs_heading.setObjectName("cardTitle")
         otext.addWidget(self._obs_heading)
         self._obs_status = QLabel()
+        self._obs_status.setTextFormat(Qt.TextFormat.PlainText)
         self._obs_status.setObjectName("mono")
         self._obs_status.setWordWrap(True)
         self._obs_status.setTextInteractionFlags(
@@ -570,7 +557,7 @@ class SetupWizard(QDialog):
         # another drive, inside a Steam library, or as a portable unzip.
         self._locate_button = QPushButton("Locate OBS…")
         self._locate_button.setObjectName("small")
-        self._locate_button.setIcon(_glyph_icon("search", T.TEXT))
+        self._locate_button.setIcon(glyphs.glyph_icon("search", T.TEXT))
         self._locate_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._locate_button.clicked.connect(self._locate_obs)
         self._locate_button.hide()
@@ -593,7 +580,7 @@ class SetupWizard(QDialog):
         self._folder_edit.setToolTip(self._folder_edit.text())
         folder_row.addWidget(self._folder_edit, 1)
         self._browse_button = QPushButton("Browse…")
-        self._browse_button.setIcon(_glyph_icon("folder", T.TEXT))
+        self._browse_button.setIcon(glyphs.glyph_icon("folder", T.TEXT))
         self._browse_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._browse_button.setAccessibleName("Browse for clips folder")
         self._browse_button.clicked.connect(self._pick_folder)
@@ -641,6 +628,7 @@ class SetupWizard(QDialog):
 
         # --- error ---
         self._error_label = QLabel("")
+        self._error_label.setTextFormat(Qt.TextFormat.PlainText)
         self._error_label.setObjectName("error")
         self._error_label.setWordWrap(True)
         self._error_label.hide()
@@ -657,6 +645,7 @@ class SetupWizard(QDialog):
         pcol.setContentsMargins(0, 0, 0, 0)
         pcol.setSpacing(8)
         self._progress_label = QLabel("")
+        self._progress_label.setTextFormat(Qt.TextFormat.PlainText)
         self._progress_label.setObjectName("progress")
         self._progress_label.setWordWrap(True)
         pcol.addWidget(self._progress_label)
@@ -697,50 +686,19 @@ class SetupWizard(QDialog):
             self._play_entrance()
 
     def _play_entrance(self) -> None:
-        """Fade the blocks in one after another, then drop the effects —
-        a QGraphicsOpacityEffect left in place renders the widget offscreen
-        on every repaint for nothing.
+        self._stop_entrance()
+        self._entrance_tween = anim.rise(
+            self._entrance, dy=0, ms=260, stagger=70, delay=30,
+        )
 
-        One linear tween spans the whole stagger and each block reads its own
-        eased slice of it; a block's effect is dropped the frame it reaches
-        full opacity, and anything left is dropped when the tween ends."""
-        dur, step, lead = 260, 70, 30
-        ease = QEasingCurve(QEasingCurve.Type.OutCubic)
-        pending: list[tuple[QWidget, QGraphicsOpacityEffect, int]] = []
-        for i, w in enumerate(self._entrance):
-            effect = QGraphicsOpacityEffect(w)
-            effect.setOpacity(0.0)
-            w.setGraphicsEffect(effect)
-            pending.append((w, effect, lead + i * step))
-        total = lead + (len(pending) - 1) * step + dur if pending else 1
-
-        def frame(p: float) -> None:
-            t = p * total
-            for item in list(pending):
-                w, effect, delay = item
-                k = (t - delay) / dur
-                if k <= 0.0:
-                    continue
-                if k >= 1.0:
-                    pending.remove(item)
-                    self._drop_effect(w)
-                else:
-                    effect.setOpacity(ease.valueForProgress(k))
-
-        def done() -> None:
-            for w, _effect, _delay in pending:
-                self._drop_effect(w)
-            pending.clear()
+    def _stop_entrance(self) -> None:
+        if self._entrance_tween is not None:
+            self._entrance_tween.stop()
             self._entrance_tween = None
 
-        self._entrance_tween = anim.tween(total, frame, QEasingCurve.Type.Linear, done)
-
-    @staticmethod
-    def _drop_effect(widget: QWidget) -> None:
-        try:
-            widget.setGraphicsEffect(None)
-        except RuntimeError:
-            pass   # dialog already gone
+    def hideEvent(self, e) -> None:
+        self._stop_entrance()
+        super().hideEvent(e)
 
     # ------------------------------------------------------------------ detection
 
@@ -758,7 +716,6 @@ class SetupWizard(QDialog):
             self._set_obs_state(False, heading, str(exc))
             self._locate_button.show()
             self._start_button.setEnabled(False)
-            self._found_obs = False
             return
 
         install = obs_locator.find_install_dir() or ""
@@ -766,7 +723,6 @@ class SetupWizard(QDialog):
                             install)
         self._locate_button.hide()
         self._start_button.setEnabled(True)
-        self._found_obs = True
 
     def _set_obs_state(self, ok: bool, heading: str, detail: str) -> None:
         self._status_mark.set_ok(ok)
@@ -829,7 +785,13 @@ class SetupWizard(QDialog):
         quality = _QUALITY_CHOICES[self._quality_choice.current_index()][2]
         replay_seconds = _REPLAY_CHOICES[self._replay_choice.current_index()][1]
 
-        self._worker = _SetupWorker(folder, quality, replay_seconds)
+        if self._worker is not None:
+            if self._worker.isRunning():
+                return
+            self._worker.deleteLater()
+            self._worker = None
+
+        self._worker = _SetupWorker(folder, quality, replay_seconds, parent=self)
         self._worker.progress.connect(self._progress_label.setText)
         self._worker.finished_ok.connect(self._on_success)
         self._worker.failed.connect(self._on_failure)

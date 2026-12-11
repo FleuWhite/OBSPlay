@@ -67,6 +67,8 @@ class NotificationsModule:
             "obs.disconnected":          None,
             "obs.aac_switched":          "aac_switched",
             "obs.file_organized":        None,  # always show when SmartFolders fires it
+            "obs.mic_restored":          None,
+            "obs.mic_drifted":           None,
         }
 
         for obs_event, cfg_key in event_map.items():
@@ -132,6 +134,12 @@ class NotificationsModule:
                 game = kwargs.get("game", "")
                 label = f"Saved to {game}" if game else "File organized"
                 sub = os.path.basename(kwargs.get("dest", "") or kwargs.get("path", "") or "")
+            elif event == "obs.mic_restored":
+                sub = kwargs.get("name", "")
+            elif event == "obs.mic_drifted":
+                pinned = kwargs.get("pinned", "")
+                current = kwargs.get("current", "")
+                sub = f"{pinned} offline · using {current}" if pinned else current
             elif event in ("obs.replay_buffer_saved", "obs.recording_stopped"):
                 sub = _file_detail(kwargs.get("path", ""))
             elif event == "obs.disconnected":

@@ -2,7 +2,7 @@
 Status Indicator module — subscribes to OBS events and drives IndicatorWidget.
 
 Uses the same _Bridge (QObject + pyqtSignal) pattern as NotificationsModule
-so that signal emission from the IPC thread is safe and the slot always runs
+so that signal emission from the websocket thread is safe and the slot always runs
 on the Qt main thread.
 """
 from __future__ import annotations
@@ -32,7 +32,7 @@ class StatusIndicatorModule:
         self._subscriptions: list[tuple[str, callable]] = []
         self._bridge = _Bridge()
 
-        # Current state (mutated from IPC thread, read on Qt thread via signal)
+        # Current state (mutated from the websocket thread, read on Qt thread via signal)
         self._replay_active    = False
         self._recording_active = False
         self._recording_paused = False
@@ -71,6 +71,7 @@ class StatusIndicatorModule:
             "obs.recording_paused":      self._on_recording_paused,
             "obs.recording_unpaused":    self._on_recording_unpaused,
             "obs.connected":             self._on_connected,
+            "obs.disconnected":          self._on_disconnected,
         }
         for event, handler in event_handlers.items():
             self._bus.subscribe(event, handler)
@@ -94,6 +95,7 @@ class StatusIndicatorModule:
         self._config.on_change(self._on_config_change)
 
     def stop(self) -> None:
+        self._config.remove_watcher(self._on_config_change)
         for event, handler in self._subscriptions:
             self._bus.unsubscribe(event, handler)
         self._subscriptions.clear()
@@ -102,7 +104,7 @@ class StatusIndicatorModule:
             self._widget = None
 
     # ------------------------------------------------------------------
-    # EventBus handlers (called from IPC / background thread)
+    # EventBus handlers (called from the websocket thread)
     # ------------------------------------------------------------------
 
     def _emit_state(self) -> None:
@@ -152,6 +154,16 @@ class StatusIndicatorModule:
     def _on_connected(self, **_kwargs) -> None:
         # OBSWebSocket replays the current output state right after obs.connected,
         # so we just make sure the widget is in the correct initial state.
+        self._emit_state()
+
+    def _on_disconnected(self, **_kwargs) -> None:
+        # OBS sends no *_stopped events when it exits or crashes: without this
+        # the capsule kept a ticking REC timer (and its frame timer) forever.
+        self._replay_active = False
+        self._recording_active = False
+        self._recording_paused = False
+        self._rec_start = None
+        self._rec_accum = 0.0
         self._emit_state()
 
     # ------------------------------------------------------------------

@@ -1,24 +1,28 @@
-name: Create private release
+name: Create release
 
 on:
   push:
     tags: ["v*"]
 
 jobs:
-  release:
+  # Everything that runs third-party code (pip, choco, PyInstaller, ISCC)
+  # happens here, with a read-only token.  Only the publish job can write.
+  build:
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           lfs: true
+          persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
-          cache: pip
 
       - run: python -m pip install -r requirements-build.txt
 
@@ -35,7 +39,10 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = python -c "from core.version import APP_VERSION; print(APP_VERSION)"
+          $version = (python -c "from core.version import APP_VERSION; print(APP_VERSION)").Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.]+)?$') {
+            throw "Invalid APP_VERSION format: $version"
+          }
           if ($env:GITHUB_REF_NAME -ne "v$version") {
             throw "Tag $env:GITHUB_REF_NAME does not match core.version $version"
           }
@@ -47,14 +54,37 @@ jobs:
 
       - name: Create corresponding source archive
         shell: pwsh
-        run: git archive --format=zip --output "OBSPlay-${{ steps.version.outputs.version }}-source.zip" HEAD
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: git archive --format=zip --output "OBSPlay-$($env:RELEASE_VERSION)-source.zip" HEAD
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-files
+          path: |
+            installer/output/OBSPlay-Setup-${{ steps.version.outputs.version }}.exe
+            OBSPlay-${{ steps.version.outputs.version }}-source.zip
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: release-files
+          path: release-files
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh release create $env:GITHUB_REF_NAME
-          installer/output/OBSPlay-Setup-${{ steps.version.outputs.version }}.exe
-          OBSPlay-${{ steps.version.outputs.version }}-source.zip
-          --generate-notes
-          --title "OBSPlay ${{ steps.version.outputs.version }}"
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "release-files/installer/output/OBSPlay-Setup-$RELEASE_VERSION.exe" \
+            "release-files/OBSPlay-$RELEASE_VERSION-source.zip" \
+            --generate-notes \
+            --title "OBSPlay $RELEASE_VERSION"

@@ -5,23 +5,16 @@ screen and both give the game its input back the moment they start closing.
 """
 from __future__ import annotations
 
-import ctypes
-
 from PyQt6.QtCore import QEasingCurve, Qt
-
-from ui import anim
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import QWidget
+
+from core import winapi
+from ui import anim
 
 IN_MS = 320
 OUT_MS = 220
 _DIM_MAX = 110          # alpha at full dim (≈ 43 %)
-
-_GWL_EXSTYLE        = -20
-_WS_EX_LAYERED      = 0x00080000
-_WS_EX_TOOLWINDOW   = 0x00000080
-_WS_EX_NOACTIVATE   = 0x08000000
-_WS_EX_TRANSPARENT  = 0x00000020
 
 
 class Backdrop(QWidget):
@@ -51,16 +44,16 @@ class Backdrop(QWidget):
     def show_on(self, geometry) -> None:
         self.setGeometry(geometry)
         self.show()
-        try:
-            hwnd = int(self.winId())
-            u = ctypes.windll.user32
-            ex = u.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-            # LAYERED + TOOLWINDOW + NOACTIVATE — deliberately NO WS_EX_TRANSPARENT
-            ex |= _WS_EX_LAYERED | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE
-            ex &= ~_WS_EX_TRANSPARENT
-            u.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex)
-        except Exception:
-            pass
+        # LAYERED + TOOLWINDOW + NOACTIVATE — deliberately NO WS_EX_TRANSPARENT
+        winapi.apply_window_exstyle(
+            int(self.winId()),
+            add_flags=(
+                winapi.WS_EX_LAYERED
+                | winapi.WS_EX_TOOLWINDOW
+                | winapi.WS_EX_NOACTIVATE
+            ),
+            remove_flags=winapi.WS_EX_TRANSPARENT,
+        )
         self.fade_to(1.0, IN_MS)
 
     def dismiss(self) -> None:
@@ -75,9 +68,17 @@ class Backdrop(QWidget):
         if self._anim is not None:
             self._anim.stop()
         start = self._dim
-        done = (lambda: self._dim <= 0.01 and on_done()) if on_done else None
-        self._anim = anim.tween(ms, lambda p: self._set_dim(anim.lerp(start, target, p)),
-                                QEasingCurve.Type.OutCubic, done)
+
+        def _done() -> None:
+            if on_done is not None and self._dim <= 0.01:
+                on_done()
+
+        self._anim = anim.tween(
+            ms,
+            lambda p: self._set_dim(anim.lerp(start, target, p)),
+            QEasingCurve.Type.OutCubic,
+            _done if on_done is not None else None,
+        )
 
     def _set_dim(self, v) -> None:
         self._dim = float(v)
@@ -90,17 +91,11 @@ class Backdrop(QWidget):
         backdrop on top of them."""
         if not self.isVisible():
             return
-        try:
-            hwnd = int(self.winId())
-            u = ctypes.windll.user32
-            ex = u.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-            if on:
-                ex |= _WS_EX_TRANSPARENT
-            else:
-                ex &= ~_WS_EX_TRANSPARENT
-            u.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex)
-        except Exception:
-            pass
+        winapi.apply_window_exstyle(
+            int(self.winId()),
+            add_flags=winapi.WS_EX_TRANSPARENT if on else 0,
+            remove_flags=0 if on else winapi.WS_EX_TRANSPARENT,
+        )
 
     def paintEvent(self, _) -> None:
         p = QPainter(self)

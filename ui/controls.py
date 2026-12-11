@@ -18,8 +18,8 @@ from __future__ import annotations
 import math
 import time
 
-from PyQt6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFontMetrics, QPainter, QPen
+from PyQt6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QFontMetrics, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractButton, QApplication, QLabel, QSizePolicy, QVBoxLayout, QWidget,
 )
@@ -37,6 +37,7 @@ for _table in (_hk._VK_LETTERS, _hk._VK_DIGITS, _hk._VK_SPECIAL):
         if _vk not in _VK_NAMES or len(_name) < len(_VK_NAMES[_vk]):
             _VK_NAMES[_vk] = _name
 _MOD_VKS = {0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5}
+_F_KEYS = {f"f{i}" for i in range(1, 13)}
 
 # cubic-bezier(.16,1,.3,1) from the mockups ~ OutQuart
 _EASE = QEasingCurve.Type.OutQuart
@@ -49,12 +50,7 @@ def _caps(hotkey: str) -> list[str]:
     return [names.get(p, p.upper()) for p in (hotkey or "").split("+") if p]
 
 
-def mix(a: QColor, b: QColor, t: float) -> QColor:
-    t = max(0.0, min(1.0, t))
-    return QColor(round(a.red() + (b.red() - a.red()) * t),
-                  round(a.green() + (b.green() - a.green()) * t),
-                  round(a.blue() + (b.blue() - a.blue()) * t),
-                  round(a.alpha() + (b.alpha() - a.alpha()) * t))
+mix = T.mix
 
 
 def draw_keycap(p: QPainter, cap: str, x: float, cy: float, lime: bool = False) -> float:
@@ -119,16 +115,8 @@ class HotkeyEdit(QAbstractButton):
         self.clicked.connect(self._start)
         self._sync()
 
-    # QLineEdit-compatible surface for the settings code
     def text(self) -> str:
         return self._value
-
-    def setText(self, value: str) -> None:
-        self._value = value or ""
-        self._sync()
-
-    def is_listening(self) -> bool:
-        return self._listening
 
     def _sync(self) -> None:
         self.setAccessibleName(
@@ -156,10 +144,6 @@ class HotkeyEdit(QAbstractButton):
         self.setFocus(Qt.FocusReason.OtherFocusReason)
         self._sync()
         self.listening.emit(True)
-
-    def cancel(self) -> None:
-        if self._listening:
-            self._stop()
 
     def _stop(self) -> None:
         self._listening = False
@@ -223,8 +207,8 @@ class HotkeyEdit(QAbstractButton):
         name = _VK_NAMES.get(vk)
         if name is None:
             return                      # a key core.hotkeys cannot register
-        if not mods and not name.startswith("f"):
-            return                      # a bare letter would fire while typing
+        if not mods and name not in _F_KEYS:
+            return                      # only F1-F12 are allowed without modifiers
         value = "+".join(mods + [name])
         changed = value != self._value
         self._value = value
@@ -394,16 +378,6 @@ class Segmented(QWidget):
     def value(self):
         return self._opts[self._idx][0]
 
-    currentData = value
-
-    def labels(self) -> list[str]:
-        return [label for _v, label in self._opts]
-
-    def setValue(self, value, animate: bool = False) -> None:
-        values = [o[0] for o in self._opts]
-        if value in values:
-            self._select(values.index(value), emit=False, animate=animate)
-
     def _sync_name(self) -> None:
         self.setAccessibleName(f"{self._opts[self._idx][1]} selected")
 
@@ -509,9 +483,9 @@ class Segmented(QWidget):
 
 def label(text: str, px: int = 13, weight: int = 400, color: str = T.TEXT,
           mono: bool = False, wrap: bool = False) -> QLabel:
-    """A QLabel with its own font/colour stylesheet.  Integer px only: Qt's
-    stylesheet parser silently drops fractional pixel sizes."""
+    """A plain-text QLabel with its own font/colour stylesheet."""
     lab = QLabel(text)
+    lab.setTextFormat(Qt.TextFormat.PlainText)
     lab.setStyleSheet(f"{T.css_font(int(px), weight, mono)} color: {color}; background: transparent;")
     lab.setWordWrap(wrap)
     return lab
@@ -597,7 +571,7 @@ class _DisclosureHeader(QAbstractButton):
         p.rotate(180 + 90 * self._open.v)
         glyphs.draw(p, "back", QRectF(-7, -7, 14, 14), col, 2.2)
         p.restore()
-        p.setFont(T.font(12.5, T_weight(600)))
+        p.setFont(T.font(12.5, T.weight(600)))
         p.setPen(col)
         p.drawText(QRectF(24, 0, self.width() - 24, self.height()),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.text())
@@ -615,6 +589,7 @@ class Disclosure(QWidget):
 
     def __init__(self, text: str = "Advanced", parent=None) -> None:
         super().__init__(parent)
+        self._rise_handle: anim.Tween | None = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
@@ -628,29 +603,39 @@ class Disclosure(QWidget):
         lay.addWidget(self.content)
         self.header.toggled.connect(self._set_open)
 
+    def _stop_rise(self) -> None:
+        if self._rise_handle is not None:
+            self._rise_handle.stop()
+            self._rise_handle = None
+
     def _set_open(self, on: bool) -> None:
+        self._stop_rise()
         self.about_to_toggle.emit()
         self.content.setVisible(on)
         if on:
             # rise() puts every row back where it was when it started.  Right
             # now the card hasn't grown yet, so the rows sit squeezed into the
             # old height — capturing that left them overlapping for good.
-            QTimer.singleShot(0, self._rise_rows)
+            anim.later(0, self, self._rise_rows)
 
     def _rise_rows(self) -> None:
         if not self.content.isVisible():
             return
+        self._stop_rise()
         # let every layout up the chain take the new height first
         QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
         rows = [self.body.itemAt(i).widget() for i in range(self.body.count())]
-        anim.rise([w for w in rows if w is not None], dy=8, ms=420, stagger=40,
-                  delay=0, easing=_EASE)
+        self._rise_handle = anim.rise(
+            [w for w in rows if w is not None], dy=8, ms=420, stagger=40,
+            delay=0, easing=_EASE,
+        )
+
+    def hideEvent(self, e) -> None:
+        self._stop_rise()
+        super().hideEvent(e)
 
     def set_open(self, on: bool) -> None:
         self.header.setChecked(on)
-
-    def is_open(self) -> bool:
-        return self.header.isChecked()
 
 
 # ── ScreenPicker ────────────────────────────────────────────────────────────
@@ -685,11 +670,12 @@ class ScreenPicker(QWidget):
                  corners: bool = True, compact: bool = False, parent=None) -> None:
         super().__init__(parent)
         self._infos = screen_infos()
-        self._missing = monitor >= len(self._infos)
+        self._n_real = len(self._infos)
+        self._missing = monitor >= self._n_real
         if self._missing:
             # Remember a monitor that is unplugged right now rather than
             # silently moving the overlay off it.
-            self._infos = self._infos + [(1920, 1080, False)] * (monitor + 1 - len(self._infos))
+            self._infos = self._infos + [(1920, 1080, False)] * (monitor + 1 - self._n_real)
         self._monitor = max(0, int(monitor))
         self._corner = corner if corner in self._CORNERS else "top-right"
         self._corners = corners
@@ -700,8 +686,6 @@ class ScreenPicker(QWidget):
         self._hot_corner: str | None = None
         self._corner_hover = {c: anim.Hover(self, ms=200) for c in self._CORNERS}
         self._screen_hover = anim.Hover(self, ms=200)
-        self._sel_v = anim.Hover(self, ms=320, easing=_EASE)
-        self._sel_v.set(1.0)
         self._kb_focus = False
         self._t0 = time.perf_counter()
         self._loop = anim.precise_timer(self)
@@ -716,22 +700,15 @@ class ScreenPicker(QWidget):
         self.setAccessibleName("Monitor and corner" if corners else "Monitor")
         self._sync_name()
 
-    # ---- getters (QComboBox / QSpinBox compatible surface)
     def monitor(self) -> int:
         return self._monitor
-
-    value = monitor
 
     def corner(self) -> str:
         return self._corner
 
-    currentData = corner
-
     def set_monitor(self, index: int) -> None:
         if 0 <= index < len(self._infos) and index != self._monitor:
             self._monitor = index
-            self._sel_v.set(0.0)
-            self._sel_v.to(1.0)
             self._restart_loop()
             self._sync_name()
             self.changed.emit()
@@ -918,10 +895,10 @@ class ScreenPicker(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         tiles = self._tiles()
-        n_real = len(screen_infos()) if not self._missing else len(self._infos) - 1
+        n_real = self._n_real
         for i, tile in enumerate(tiles):
             sel = i == self._monitor
-            missing = self._missing and i >= n_real
+            missing = i >= n_real
             radius = 10 if tile.height() > 110 else 8
             p.setBrush(T.qc("#0E1116"))
             if sel:
@@ -936,7 +913,7 @@ class ScreenPicker(QWidget):
                 p.drawRoundedRect(tile.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
             # big faint number
             num_px = max(12, round(tile.height() * (0.165 if sel else 0.21)))
-            p.setFont(T.font(num_px, T_weight(600), mono=True))
+            p.setFont(T.font(num_px, T.weight(600), mono=True))
             p.setPen(T.white(46))
             p.drawText(tile, Qt.AlignmentFlag.AlignCenter, str(i + 1))
             # caption
@@ -997,9 +974,3 @@ class ScreenPicker(QWidget):
         p.drawRoundedRect(QRectF(bx, toast.center().y() - 2 * scale,
                                  toast.right() - 6 * scale - bx, 4 * scale), 2, 2)
         p.restore()
-
-
-def T_weight(w: int):
-    from PyQt6.QtGui import QFont
-    return {400: QFont.Weight.Normal, 500: QFont.Weight.Medium,
-            600: QFont.Weight.DemiBold, 700: QFont.Weight.Bold}.get(w, QFont.Weight.Normal)

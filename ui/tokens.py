@@ -10,7 +10,6 @@ from __future__ import annotations
 from PyQt6.QtGui import QColor, QFont, QFontDatabase
 
 # ── palette (hex, for stylesheets) ──────────────────────────────────────────
-GROUND    = "#0B0D10"   # behind everything
 PANEL     = "#0F1115"   # overlay panels (painted with PANEL_ALPHA)
 WINDOW    = "#0E1013"   # ordinary windows, player
 SIDEBAR   = "#111317"
@@ -37,7 +36,6 @@ PANEL_ALPHA = 232       # ≈ .91 — the game shows through just enough
 
 RADIUS_CARD = 18
 RADIUS_CTRL = 14
-RADIUS_SMALL = 10
 
 
 def qc(hex_color: str, alpha: int | None = None) -> QColor:
@@ -49,6 +47,16 @@ def qc(hex_color: str, alpha: int | None = None) -> QColor:
 
 def white(alpha: int) -> QColor:
     return QColor(255, 255, 255, alpha)
+
+
+def mix(a: QColor, b: QColor, t: float) -> QColor:
+    t = max(0.0, min(1.0, t))
+    return QColor(
+        round(a.red() + (b.red() - a.red()) * t),
+        round(a.green() + (b.green() - a.green()) * t),
+        round(a.blue() + (b.blue() - a.blue()) * t),
+        round(a.alpha() + (b.alpha() - a.alpha()) * t),
+    )
 
 
 def rgba(hex_color: str, alpha: float) -> str:
@@ -85,6 +93,15 @@ def mono_family() -> str:
     return _resolve()[1]
 
 
+def weight(w: int) -> QFont.Weight:
+    return {
+        400: QFont.Weight.Normal,
+        500: QFont.Weight.Medium,
+        600: QFont.Weight.DemiBold,
+        700: QFont.Weight.Bold,
+    }.get(w, QFont.Weight.Normal)
+
+
 def font(px: float, weight: QFont.Weight = QFont.Weight.Normal,
          mono: bool = False) -> QFont:
     f = QFont(mono_family() if mono else ui_family())
@@ -97,7 +114,7 @@ def font(px: float, weight: QFont.Weight = QFont.Weight.Normal,
 
 def css_font(px: float, weight: int = 400, mono: bool = False) -> str:
     fam = mono_family() if mono else ui_family()
-    return f"font-family: '{fam}'; font-size: {px}px; font-weight: {weight};"
+    return f"font-family: '{fam}'; font-size: {max(1, round(px))}px; font-weight: {weight};"
 
 
 def fmt_clock(seconds: float) -> str:

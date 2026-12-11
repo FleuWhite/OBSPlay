@@ -1,5 +1,5 @@
 """
-Mixed-audio preview for the editor's Audio tab.
+Mixed-audio preview for the video editor's multi-track timeline.
 
 QMediaPlayer plays exactly one audio stream, so when the user keeps a subset of
 two or more tracks (which export mixes into one with amix) the preview could
@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-import tempfile
+import threading
 
 from PyQt6.QtCore import QObject, QProcess, QUrl, pyqtSignal
 
@@ -25,9 +25,10 @@ try:
 except ImportError:                      # player.py falls back to the system player
     pass
 
+from core import paths as _paths, winapi as _winapi
 from modules.gallery.thumbnailer import _find_ffmpeg
 
-_MIX_DIR = os.path.join(tempfile.gettempdir(), "obsplay_preview_mix")
+_MIX_DIR = _paths.cache_dir("preview_mix")
 
 # The follower re-seeks only past these offsets.  Paused, any visible offset is
 # corrected; while playing, a re-seek is an audible glitch, so small drift is
@@ -67,15 +68,12 @@ class PreviewMixer(QObject):
         path = self._target(src, indices)
         return path if os.path.isfile(path) else ""
 
-    def is_rendering(self, src: str, indices: tuple[int, ...]) -> bool:
-        return self._job == (src, indices)
-
     def request(self, src: str, indices: tuple[int, ...]) -> None:
         if self._job == (src, indices):
             return
         self.cancel()
         ffmpeg = _find_ffmpeg()
-        if not ffmpeg or ffmpeg == "NOT_FOUND":
+        if not ffmpeg:
             self.ready.emit(src, indices, "")
             return
         out = self._target(src, indices)
@@ -89,16 +87,33 @@ class PreviewMixer(QObject):
         proc = QProcess(self)
         proc.setProgram(ffmpeg)
         proc.setArguments([
-            "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-vn",
+            "-protocol_whitelist", "file",
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-i", os.path.abspath(src), "-vn",
             "-filter_complex", amix_filter(indices), "-map", "[aout]",
             # Lossless and nearly free to encode: ~1 s for 9 min of 4 tracks.
             "-c:a", "flac", "-compression_level", "0", "-f", "flac", part,
         ])
+        proc.started.connect(lambda p=proc: _winapi.assign_pid_to_shared_job(int(p.processId())))
         proc.finished.connect(
             lambda code, _status, p=proc: self._on_finished(p, src, indices, out, part, code))
+        proc.errorOccurred.connect(
+            lambda err, p=proc: self._on_error(p, src, indices, part, err))
         self._proc = proc
         self._job = (src, indices)
         proc.start()
+
+    def _on_error(self, proc: QProcess, src: str, indices: tuple[int, ...],
+                  part: str, err) -> None:
+        if err != QProcess.ProcessError.FailedToStart:
+            return
+        proc.deleteLater()
+        if proc is not self._proc:
+            return
+        self._proc = None
+        self._job = None
+        _remove(part)
+        self.ready.emit(src, indices, "")
 
     def _on_finished(self, proc: QProcess, src: str, indices: tuple[int, ...],
                      out: str, part: str, code: int) -> None:
@@ -126,6 +141,7 @@ class PreviewMixer(QObject):
         if proc.state() != QProcess.ProcessState.NotRunning:
             proc.kill()
             proc.waitForFinished(2000)
+        proc.deleteLater()
         if job:
             _remove(self._target(*job) + ".part")
 
@@ -133,12 +149,7 @@ class PreviewMixer(QObject):
         """Cancel and delete every rendered mix. The follower must be detached
         first: Windows refuses to delete a file the media backend holds."""
         self.cancel()
-        try:
-            names = os.listdir(_MIX_DIR)
-        except OSError:
-            return
-        for name in names:
-            _remove(os.path.join(_MIX_DIR, name))
+        _purge_mix_dir()
 
 
 def _remove(path: str) -> None:
@@ -146,6 +157,18 @@ def _remove(path: str) -> None:
         os.remove(path)
     except OSError:
         pass
+
+
+def _purge_mix_dir() -> None:
+    try:
+        names = os.listdir(_MIX_DIR)
+    except OSError:
+        return
+    for name in names:
+        _remove(os.path.join(_MIX_DIR, name))
+
+
+threading.Thread(target=_purge_mix_dir, daemon=True, name="PreviewMixPurge").start()
 
 
 class AudioFollower(QObject):
@@ -213,3 +236,5 @@ class AudioFollower(QObject):
         limit = _RESYNC_PLAYING_MS if playing else _RESYNC_PAUSED_MS
         if abs(self._player.position() - ms) > limit:
             self._player.setPosition(ms)
+            if playing and self._player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                self._player.play()

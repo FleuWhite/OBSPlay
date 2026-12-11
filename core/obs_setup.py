@@ -29,13 +29,12 @@ import secrets
 import string
 import subprocess
 
-from core import obs_locator
+from core import obs_locator, winapi
 
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 PROFILE_NAME = "OBSPlay"
 COLLECTION_NAME = "OBSPlay"
-SCENE_NAME = "OBSPlay"
 
 # Quality preset -> constant-quality value. Lower means better and bigger.
 QUALITY_PRESETS = {
@@ -129,13 +128,19 @@ class _DEVMODE(ctypes.Structure):
 
 _ENUM_CURRENT_SETTINGS = -1
 
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_user32.EnumDisplaySettingsW.argtypes = [
+    ctypes.wintypes.LPCWSTR, ctypes.wintypes.DWORD, ctypes.POINTER(_DEVMODE),
+]
+_user32.EnumDisplaySettingsW.restype = ctypes.wintypes.BOOL
+
 
 def primary_resolution() -> tuple[int, int]:
     """True pixel resolution of the primary display, immune to DPI scaling."""
     devmode = _DEVMODE()
     devmode.dmSize = ctypes.sizeof(_DEVMODE)
-    if ctypes.windll.user32.EnumDisplaySettingsW(None, _ENUM_CURRENT_SETTINGS,
-                                                ctypes.byref(devmode)):
+    if _user32.EnumDisplaySettingsW(None, _ENUM_CURRENT_SETTINGS,
+                                    ctypes.byref(devmode)):
         if devmode.dmPelsWidth and devmode.dmPelsHeight:
             return int(devmode.dmPelsWidth), int(devmode.dmPelsHeight)
     return 1920, 1080
@@ -211,19 +216,33 @@ def _run_capability_probe(exe: str) -> configparser.RawConfigParser | None:
     if not os.path.isfile(exe):
         return None
     try:
-        result = subprocess.run(
-            [exe], capture_output=True, timeout=20, text=True, creationflags=_NO_WIN,
-        )
+        # Only the spawn needs the plain DLL search order; holding it (and its
+        # process-wide lock) through a 20 s probe would stall other launches.
+        with winapi.plain_dll_search():
+            proc = subprocess.Popen(
+                [exe], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, creationflags=_NO_WIN,
+            )
+        try:
+            stdout, _ = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return None
     except (OSError, subprocess.SubprocessError):
         return None
-    if not result.stdout:
+    if not stdout:
         return None
     parser = _new_parser()
     try:
-        parser.read_string(result.stdout)
+        parser.read_string(stdout)
     except configparser.Error:
         return None
     return parser
+
+
+def _truthy(value: str) -> bool:
+    return value.strip().lower() in ("1", "true", "yes")
 
 
 def detect_encoders() -> dict[str, bool]:
@@ -238,18 +257,40 @@ def detect_encoders() -> dict[str, bool]:
 
     nvenc = _run_capability_probe(os.path.join(bin_dir, "obs-nvenc-test.exe"))
     if nvenc and nvenc.has_section("general"):
-        if nvenc.get("general", "nvenc_supported", fallback="false").lower() == "true":
+        if _truthy(nvenc.get("general", "nvenc_supported", fallback="false")):
             for codec, key in (("h264", "nvenc_h264"), ("hevc", "nvenc_hevc"), ("av1", "nvenc_av1")):
                 if nvenc.has_section(codec):
-                    caps[key] = nvenc.get(codec, "codec_supported", fallback="0") == "1"
+                    caps[key] = _truthy(nvenc.get(codec, "codec_supported", fallback="0"))
 
     qsv = _run_capability_probe(os.path.join(bin_dir, "obs-qsv-test.exe"))
     if qsv:
-        caps["qsv_h264"] = qsv.has_section("h264") or qsv.has_section("general")
+        for sec in qsv.sections():
+            if sec == "h264" and _truthy(qsv.get(sec, "codec_supported", fallback="1")):
+                caps["qsv_h264"] = True
+                break
+            if (
+                _truthy(qsv.get(sec, "supports_avc", fallback="false"))
+                or _truthy(qsv.get(sec, "supports_h264", fallback="false"))
+                or (
+                    _truthy(qsv.get(sec, "is_intel", fallback="false"))
+                    and _truthy(qsv.get(sec, "h264", fallback="false"))
+                )
+            ):
+                caps["qsv_h264"] = True
+                break
 
     amf = _run_capability_probe(os.path.join(bin_dir, "obs-amf-test.exe"))
     if amf:
-        caps["amf_h264"] = amf.has_section("h264") or amf.has_section("avc")
+        for sec in amf.sections():
+            if _truthy(amf.get(sec, "is_amd", fallback="false")) and (
+                _truthy(amf.get(sec, "supports_avc", fallback="false"))
+                or _truthy(amf.get(sec, "supports_h264", fallback="false"))
+            ):
+                caps["amf_h264"] = True
+                break
+            if sec in ("h264", "avc") and _truthy(amf.get(sec, "codec_supported", fallback="0")):
+                caps["amf_h264"] = True
+                break
 
     return caps
 
@@ -266,8 +307,8 @@ def choose_record_encoder(quality: str = DEFAULT_QUALITY) -> tuple[str, dict]:
     version = obs_locator.obs_version() or (30, 0, 0)
 
     if caps["nvenc_h264"]:
-        # OBS 30 renamed the NVENC encoders when it replaced the old FFmpeg path.
-        encoder = "obs_nvenc_h264_tex" if version >= (30, 0, 0) else "jim_nvenc"
+        # OBS 31 introduced obs_nvenc_h264_tex; OBS 28-30 use jim_nvenc.
+        encoder = "obs_nvenc_h264_tex" if version >= (31, 0, 0) else "jim_nvenc"
         return encoder, {
             "rate_control": "CQP",
             "cqp": preset["cqp"],
@@ -325,7 +366,7 @@ def profile_exists() -> bool:
     return bool(directory and os.path.isfile(os.path.join(directory, "basic.ini")))
 
 
-def _replay_buffer_megabytes(width: int, height: int, seconds: int) -> int:
+def replay_buffer_megabytes(width: int, height: int, seconds: int) -> int:
     """Memory cap for the replay buffer, sized from the pixel rate.
 
     OBS keeps the whole buffer in RAM, so leaving this unbounded is how people
@@ -335,6 +376,8 @@ def _replay_buffer_megabytes(width: int, height: int, seconds: int) -> int:
     megabits_per_second = 25 * max(1.0, megapixels)
     estimate = int(megabits_per_second * seconds / 8 * 1.3)
     return max(512, min(estimate, 8192))
+
+
 
 
 def write_profile(
@@ -354,6 +397,10 @@ def write_profile(
 
     width, height = primary_resolution()
     encoder, encoder_settings = choose_record_encoder(quality)
+    version = obs_locator.obs_version() or (30, 2, 0)
+    # hybrid_mp4 was introduced in OBS 30.2; older OBS 28-30.1 builds use mkv
+    # so recordings still survive a crash mid-capture.
+    rec_format = "hybrid_mp4" if version >= (30, 2, 0) else "mkv"
     track_mask = (1 << audio_tracks) - 1
 
     parser = _read_ini(os.path.join(directory, "basic.ini"))
@@ -367,14 +414,14 @@ def write_profile(
         "RecType": "Standard",
         # Forward slashes sidestep the backslash escaping OBS applies to ini values.
         "RecFilePath": recordings_dir.replace("\\", "/"),
-        "RecFormat2": "hybrid_mp4",   # mp4 that survives a crash mid-recording
+        "RecFormat2": rec_format,
         "RecEncoder": encoder,
         "RecAudioEncoder": "ffmpeg_aac",
         "RecTracks": track_mask,
         "RecSplitFile": False,
         "RecRB": True,
         "RecRBTime": replay_seconds,
-        "RecRBSize": _replay_buffer_megabytes(width, height, replay_seconds),
+        "RecRBSize": replay_buffer_megabytes(width, height, replay_seconds),
         "RecRBPrefix": "Replay",
         **{f"Track{i}Bitrate": 160 for i in range(1, audio_tracks + 1)},
     })
@@ -436,27 +483,3 @@ def configure_obs_shell(select_profile: bool = True) -> None:
 
     _write_ini(parser, path)
 
-
-def undo_tray_start() -> None:
-    """Clear the start-in-tray flags earlier setups wrote. Requires OBS closed.
-
-    Writes only when one of those flags is actually on, so an already clean
-    config is never rewritten.
-    """
-    path = obs_locator.user_ini_path()
-    if not path or not os.path.isfile(path):
-        return
-    parser = _read_ini(path)
-    keys = ("SysTrayWhenStarted", "SysTrayMinimizeToTray")
-    if not any(parser.getboolean("BasicWindow", k, fallback=False) for k in keys):
-        return
-    _set(parser, "BasicWindow", {k: False for k in keys})
-    _write_ini(parser, path)
-
-
-def current_profile_name() -> str:
-    path = obs_locator.user_ini_path()
-    if not path:
-        return ""
-    parser = _read_ini(path)
-    return parser.get("Basic", "Profile", fallback="")

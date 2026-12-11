@@ -5,6 +5,7 @@ from PyQt6.QtWidgets import QSystemTrayIcon, QMenu, QApplication
 from PyQt6.QtCore import Qt
 
 from core.version import APP_VERSION
+from ui import tokens as T
 
 
 def _make_tray_icon() -> QIcon:
@@ -13,7 +14,7 @@ def _make_tray_icon() -> QIcon:
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setBrush(QColor("#76B900"))
+    painter.setBrush(QColor(T.LIME))
     painter.setPen(Qt.PenStyle.NoPen)
     painter.drawEllipse(1, 1, size - 2, size - 2)
     painter.end()
@@ -99,7 +100,7 @@ class TrayIcon(QSystemTrayIcon):
         self.setToolTip(f"OBSPlay — {status}")
 
     def notify(self, title: str, message: str) -> None:
-        self.showMessage(title, message, _make_tray_icon(), 6000)
+        self.showMessage(title, message, self.icon(), 6000)
 
     def set_update_action(self, text: str, enabled: bool = True) -> None:
         self._update_action.setText(text)

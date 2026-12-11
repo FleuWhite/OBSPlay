@@ -6,17 +6,19 @@ One _AudioTrackLane per audio stream:
     [keep ✓]  Track N · meta        [ ~~~~ waveform ~~~~ ]
 
 The waveform is drawn natively (QPainter) so it themes with the rest of the
-editor (lime accent #C6F432), shades silent regions, syncs a playhead with
-playback, dims the area outside the trim selection, and seeks on click/drag —
-mirroring the conventions in player._Scrubber.
+editor (lime accent #C6F432), shades silent regions, and seeks on click/drag —
+mirroring the conventions in player._Scrubber.  The playhead and trim dim are
+painted once across every row by player._TimelineOverlay.
 
 This module is imported by player.py, so it must not import from it; the small
 button/toggle widgets it needs are defined locally.
 """
 from __future__ import annotations
 
+import html
+
 from PyQt6.QtCore import Qt, QRectF, QPointF, pyqtSignal
-from PyQt6.QtGui import QPainter, QColor, QPen, QBrush, QPainterPath
+from PyQt6.QtGui import QPainter, QColor, QPen, QBrush
 from PyQt6.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QLabel
 
 _GREEN      = QColor(198, 244, 50)
@@ -108,9 +110,6 @@ class _WaveformView(QWidget):
         self._loading = True
         self._kept    = True
         self._dur_ms  = 0
-        self._pos_ms  = 0
-        self._trim_in_ms  = -1
-        self._trim_out_ms = -1
         self._hover_x = -1
         self._dragging = False
         self._gain = 1.0
@@ -137,19 +136,7 @@ class _WaveformView(QWidget):
         self.update()
 
     def set_duration(self, ms: int) -> None:
-        self._dur_ms = ms; self.update()
-
-    def set_position(self, ms: int) -> None:
-        self._pos_ms = ms
-        if not self._dragging:
-            self.update()
-
-    def set_trim(self, in_ms: int, out_ms: int) -> None:
-        self._trim_in_ms, self._trim_out_ms = in_ms, out_ms
-        self.update()
-
-    def clear_trim(self) -> None:
-        self._trim_in_ms = self._trim_out_ms = -1
+        self._dur_ms = ms
         self.update()
 
     # ── interaction ──────────────────────────────────────────────────────────
@@ -268,24 +255,32 @@ class _AudioTrackLane(QWidget):
         info.addStretch(1)
         if source:
             title = QLabel()
+            title.setTextFormat(Qt.TextFormat.PlainText)
             title.setStyleSheet(
-                f"color: rgba(242,244,245,230); font-size: 12.5px; background: transparent; {_F}")
+                f"color: rgba(242,244,245,230); font-size: 12px; background: transparent; {_F}")
             title.ensurePolished()      # stylesheet font before measuring
             title.setText(title.fontMetrics().elidedText(_short(source), Qt.TextElideMode.ElideRight, 118))
             sub = QLabel()
+            sub.setTextFormat(Qt.TextFormat.PlainText)
             sub.setStyleSheet(f"color: #7F8790; font-size: 11px; background: transparent; {_F}")
             sub.ensurePolished()
             sub.setText(sub.fontMetrics().elidedText(meta, Qt.TextElideMode.ElideRight, 118))
             info.addWidget(title)
             info.addWidget(sub)
-            wrap.setToolTip(f"{source}\n{meta}")
+            wrap.setToolTip(
+                f"<span style='white-space:pre'>{html.escape(source)}\n{html.escape(meta)}</span>"
+            )
         else:
-            title = QLabel(f"{name}" + (f" <span style='color:#7F8790'>· {kind}</span>" if kind else ""))
+            esc_name = html.escape(name)
+            esc_kind = html.escape(kind)
+            title = QLabel(
+                esc_name + (f" <span style='color:#7F8790'>· {esc_kind}</span>" if kind else "")
+            )
             title.setTextFormat(Qt.TextFormat.RichText)
             title.setStyleSheet(
-                f"color: rgba(242,244,245,230); font-size: 12.5px; background: transparent; {_F}")
+                f"color: rgba(242,244,245,230); font-size: 12px; background: transparent; {_F}")
             info.addWidget(title)
-            wrap.setToolTip(name)
+            wrap.setToolTip(f"<span style='white-space:pre'>{esc_name}</span>")
         info.addStretch(1)
         lay.addWidget(wrap, 0)
 
@@ -313,10 +308,6 @@ class _AudioTrackLane(QWidget):
         self._keep.set_checked(v)
         self._wave.set_kept(v)
 
-    def set_keep_enabled(self, enabled: bool) -> None:
-        # used to lock the last remaining kept track so it can't be unchecked
-        self._keep.setEnabled(enabled)
-
     def set_tail(self, width: int) -> None:
         self._tail.setFixedWidth(max(0, width))
 
@@ -328,12 +319,3 @@ class _AudioTrackLane(QWidget):
 
     def set_duration(self, ms: int) -> None:
         self._wave.set_duration(ms)
-
-    def set_position(self, ms: int) -> None:
-        self._wave.set_position(ms)
-
-    def set_trim(self, in_ms: int, out_ms: int) -> None:
-        self._wave.set_trim(in_ms, out_ms)
-
-    def clear_trim(self) -> None:
-        self._wave.clear_trim()

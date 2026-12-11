@@ -41,7 +41,7 @@ QLabel#error {{
     color: {ERROR};
     font-size: 12px;
 }}
-QLineEdit, QComboBox, QSpinBox {{
+QLineEdit, QSpinBox {{
     background: rgba(255,255,255,10);
     border: 1px solid {BORDER};
     border-radius: 10px;
@@ -52,17 +52,7 @@ QLineEdit, QComboBox, QSpinBox {{
     selection-color: {_T.ON_LIME};
 }}
 QLineEdit:hover, QSpinBox:hover {{ border-color: rgba(255,255,255,46); }}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: rgba(198,244,50,140); }}
-QComboBox::drop-down {{ border: none; width: 24px; }}
-QComboBox QAbstractItemView {{
-    background: {_T.SURFACE_2};
-    border: 1px solid {BORDER};
-    color: {TEXT};
-    selection-background-color: rgba(198,244,50,40);
-    selection-color: {TEXT};
-    outline: none;
-    padding: 4px;
-}}
+QLineEdit:focus, QSpinBox:focus {{ border-color: rgba(198,244,50,140); }}
 QSpinBox::up-button, QSpinBox::down-button {{ width: 16px; border: none; }}
 QSpinBox {{ min-height: 20px; }}
 QPushButton {{
@@ -103,14 +93,6 @@ QProgressBar {{
     color: transparent;
 }}
 QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
-QTabWidget::pane {{ border: 1px solid {BORDER}; border-radius: 8px; top: -1px; }}
-QTabBar::tab {{
-    background: transparent;
-    color: {TEXT_DIM};
-    padding: 8px 16px;
-    border-bottom: 2px solid transparent;
-}}
-QTabBar::tab:selected {{ color: {TEXT}; border-bottom-color: {ACCENT}; }}
 QScrollArea {{ border: none; background: transparent; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; margin: 4px 2px; }}
 QScrollBar::handle:vertical {{ background: rgba(255,255,255,40); border-radius: 3px; min-height: 30px; }}

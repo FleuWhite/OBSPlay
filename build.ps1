@@ -43,13 +43,8 @@ if (-not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
     throw "Inno Setup compiler was not found at: $Iscc"
 }
 
-$compiler = Start-Process `
-    -FilePath $Iscc `
-    -ArgumentList (Join-Path $projectRoot "installer\obsplay.iss") `
-    -Wait `
-    -PassThru `
-    -WindowStyle Hidden
-if ($compiler.ExitCode -ne 0) { throw "Installer build failed" }
+& $Iscc (Join-Path $projectRoot "installer\obsplay.iss")
+if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
 
 $version = (& $Python -c "from core.version import APP_VERSION; print(APP_VERSION)").Trim()
 Write-Host "Installer: $projectRoot\installer\output\OBSPlay-Setup-$version.exe"

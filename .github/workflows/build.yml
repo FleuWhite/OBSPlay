@@ -13,11 +13,12 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           lfs: true
+          persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
           cache: pip
@@ -39,14 +40,17 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = python -c "from core.version import APP_VERSION; print(APP_VERSION)"
+          $version = (python -c "from core.version import APP_VERSION; print(APP_VERSION)").Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.]+)?$') {
+            throw "Invalid APP_VERSION format: $version"
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Build application and installer
         shell: pwsh
         run: .\build.ps1 -Python (Get-Command python).Source -Iscc "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: OBSPlay-Setup-${{ steps.version.outputs.version }}
           path: installer/output/OBSPlay-Setup-${{ steps.version.outputs.version }}.exe

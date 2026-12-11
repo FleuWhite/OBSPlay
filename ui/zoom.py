@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import time
+import weakref
 
 from PyQt6 import sip
 from PyQt6.QtCore import (
@@ -38,7 +39,12 @@ def remember_origin(widget: QWidget, path: str, rect_fn=None) -> None:
     """Called by a tile right before it asks the player to open ``path``.
     ``rect_fn(widget) -> QRect`` (global) narrows the rect to the thumbnail
     part of the tile; by default the whole widget is used."""
-    _origin.update(path=_norm(path), widget=widget, rect_fn=rect_fn, at=time.monotonic())
+    _origin.update(
+        path=_norm(path),
+        widget=weakref.ref(widget) if widget is not None else None,
+        rect_fn=rect_fn,
+        at=time.monotonic(),
+    )
 
 
 def origin_rect(path: str, fresh_only: bool = True) -> QRect | None:
@@ -48,8 +54,12 @@ def origin_rect(path: str, fresh_only: bool = True) -> QRect | None:
         return None
     if fresh_only and time.monotonic() - _origin["at"] > _ORIGIN_TTL:
         return None
-    w = _origin["widget"]
-    if w is None or sip.isdeleted(w) or not w.isVisible():
+    ref = _origin["widget"]
+    w = ref() if ref is not None else None
+    if w is None or sip.isdeleted(w):
+        _origin["widget"] = None
+        return None
+    if not w.isVisible():
         return None
     fn = _origin["rect_fn"]
     if fn is not None:
@@ -202,20 +212,29 @@ def run(pixmap: QPixmap | None, start: QRect, end: QRect, ms: int,
 
     entry = [g, None]
 
+    def _fade_step(p: float) -> None:
+        if not sip.isdeleted(g):
+            g._alpha = 1.0 - p
+            g.update()
+
     def land() -> None:
         if not sip.isdeleted(g):
             g.raise_()                 # stay above the window it hands over to
-        if on_land:
-            on_land()
-        landed[0] = True
-        if pressed[0] and on_press is not None:
-            on_press()
-        if linger_ms > 0 and not sip.isdeleted(g):
-            entry[1] = anim.tween(linger_ms, lambda p: (setattr(g, "_alpha", 1.0 - p), g.update())
-                                  if not sip.isdeleted(g) else None,
-                                  QEasingCurve.Type.OutCubic, finish)
-        else:
-            QTimer.singleShot(0, finish)
+        try:
+            if on_land:
+                on_land()
+            landed[0] = True
+            if pressed[0] and on_press is not None:
+                on_press()
+        except Exception as exc:
+            print(f"[Zoom] on_land callback failed: {exc}")
+        finally:
+            if linger_ms > 0 and not sip.isdeleted(g):
+                entry[1] = anim.tween(
+                    linger_ms, _fade_step, QEasingCurve.Type.OutCubic, finish,
+                )
+            else:
+                QTimer.singleShot(0, finish)
 
     def finish() -> None:
         if entry in _live:

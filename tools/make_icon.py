@@ -12,7 +12,7 @@ import os
 
 from PIL import Image, ImageDraw
 
-ACCENT = (118, 185, 0, 255)      # #76B900
+ACCENT = (198, 244, 50, 255)     # #C6F432 (ui.tokens.LIME)
 BACKGROUND = (24, 24, 24, 255)
 
 # Windows picks the closest size; supplying real bitmaps for each beats letting
@@ -48,7 +48,12 @@ def main() -> None:
     target = os.path.join(assets, "obsplay.ico")
 
     frames = [_render(size) for size in SIZES]
-    frames[-1].save(target, format="ICO", sizes=[(s, s) for s in SIZES])
+    frames[-1].save(
+        target,
+        format="ICO",
+        sizes=[(s, s) for s in SIZES],
+        append_images=frames[:-1],
+    )
     print(f"wrote {target}")
 
 

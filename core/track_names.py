@@ -32,11 +32,12 @@ _MAX_TRACKS = 6
 _MAX_CLIPS = 4000                      # oldest snapshots are dropped past this
 
 # Inputs that carry audio only when a setting says so (absent = off).
-_CAPTURE_AUDIO_SETTING = {
+CAPTURE_AUDIO_SETTING = {
     "game_capture": "capture_audio",
     "window_capture": "capture_audio",
     "browser_source": "reroute_audio",
 }
+_CAPTURE_AUDIO_SETTING = CAPTURE_AUDIO_SETTING
 
 _lock = threading.Lock()
 _data: dict | None = None              # {"current": {...}, "clips": {name: {...}}}
@@ -72,7 +73,11 @@ def _save() -> None:
             json.dump(data, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
     except OSError:
-        pass
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
 
 
 def _key(path: str) -> str:
@@ -192,8 +197,11 @@ def derive(out_path: str, src_path: str, layout: list[list[int]] | None) -> None
 
 # OBS's default names for its global audio devices, said shorter.  Display
 # only: the store keeps the names OBS uses.
-_SHORT = {"Desktop Audio": "Desktop", "Desktop Audio 2": "Desktop 2",
-          "Mic/Aux": "Mic", "Mic/Aux 2": "Mic 2", "Mic/Aux 3": "Mic 3", "Mic/Aux 4": "Mic 4"}
+SHORT_INPUT_LABELS = {
+    "Desktop Audio": "Desktop", "Desktop Audio 2": "Desktop 2",
+    "Mic/Aux": "Mic", "Mic/Aux 2": "Mic 2", "Mic/Aux 3": "Mic 3", "Mic/Aux 4": "Mic 4",
+}
+_SHORT = SHORT_INPUT_LABELS
 
 
 def short_label(label: str) -> str:

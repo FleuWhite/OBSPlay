@@ -27,8 +27,38 @@ MOD_NOREPEAT = 0x4000
 
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
+_PM_NOREMOVE = 0x0000
 
 _ASFW_ANY = 0xFFFFFFFF
+
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+_user32.RegisterHotKey.argtypes = [
+    ctypes.wintypes.HWND, ctypes.c_int, ctypes.wintypes.UINT, ctypes.wintypes.UINT,
+]
+_user32.RegisterHotKey.restype = ctypes.wintypes.BOOL
+_user32.UnregisterHotKey.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+_user32.UnregisterHotKey.restype = ctypes.wintypes.BOOL
+_user32.PeekMessageW.argtypes = [
+    ctypes.POINTER(ctypes.wintypes.MSG), ctypes.wintypes.HWND,
+    ctypes.wintypes.UINT, ctypes.wintypes.UINT, ctypes.wintypes.UINT,
+]
+_user32.PeekMessageW.restype = ctypes.wintypes.BOOL
+_user32.GetMessageW.argtypes = [
+    ctypes.POINTER(ctypes.wintypes.MSG), ctypes.wintypes.HWND,
+    ctypes.wintypes.UINT, ctypes.wintypes.UINT,
+]
+_user32.GetMessageW.restype = ctypes.wintypes.BOOL
+_user32.PostThreadMessageW.argtypes = [
+    ctypes.wintypes.DWORD, ctypes.wintypes.UINT,
+    ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM,
+]
+_user32.PostThreadMessageW.restype = ctypes.wintypes.BOOL
+_user32.AllowSetForegroundWindow.argtypes = [ctypes.wintypes.DWORD]
+_user32.AllowSetForegroundWindow.restype = ctypes.wintypes.BOOL
+_kernel32.GetCurrentThreadId.argtypes = []
+_kernel32.GetCurrentThreadId.restype = ctypes.wintypes.DWORD
 
 _VK_LETTERS = {c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"}
 _VK_DIGITS = {str(n): 0x30 + n for n in range(10)}
@@ -104,32 +134,28 @@ class HotkeyManager:
         self._ready.wait(timeout=2.0)
 
     def stop(self) -> None:
-        if self._thread_id:
-            ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+        thread = self._thread
+        tid = self._thread_id
         self._thread = None
         self._thread_id = 0
-
-    def rebind_all(self, bindings: list[tuple[str, Callable[[], None], str]]) -> None:
-        """Replace every binding — the pump thread is restarted to re-register."""
-        self.stop()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-        self._bindings.clear()
-        self._pending.clear()
-        self._ready.clear()
-        for hotkey, callback, name in bindings:
-            self.bind(hotkey, callback, name)
-        self.start()
+        if tid:
+            _user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
 
     # ------------------------------------------------------------------ pump thread
 
     def _pump(self) -> None:
-        user32 = ctypes.windll.user32
-        self._thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+        self._thread_id = int(_kernel32.GetCurrentThreadId())
+
+        # Force Win32 to create this thread's message queue before signalling
+        # _ready so an immediate stop() PostThreadMessageW(WM_QUIT) cannot miss.
+        msg = ctypes.wintypes.MSG()
+        _user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, _PM_NOREMOVE)
 
         registered: list[int] = []
         for hotkey_id, modifiers, vk in self._pending:
-            if user32.RegisterHotKey(None, hotkey_id, modifiers, vk):
+            if _user32.RegisterHotKey(None, hotkey_id, modifiers, vk):
                 registered.append(hotkey_id)
             else:
                 name = self._bindings.get(hotkey_id, ("?", None))[0]
@@ -137,9 +163,8 @@ class HotkeyManager:
 
         self._ready.set()
 
-        msg = ctypes.wintypes.MSG()
         while True:
-            result = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            result = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
             if result in (0, -1):   # WM_QUIT or error
                 break
             if msg.message != WM_HOTKEY:
@@ -150,11 +175,11 @@ class HotkeyManager:
             # WM_HOTKEY counts as user input, so right now this process is
             # allowed to take the foreground. Hand that right to the whole
             # process so the Qt thread can still raise a window afterwards.
-            user32.AllowSetForegroundWindow(_ASFW_ANY)
+            _user32.AllowSetForegroundWindow(_ASFW_ANY)
             try:
                 binding[1]()
             except Exception as exc:
                 print(f"[Hotkeys] handler for '{binding[0]}' failed: {exc}")
 
         for hotkey_id in registered:
-            user32.UnregisterHotKey(None, hotkey_id)
+            _user32.UnregisterHotKey(None, hotkey_id)

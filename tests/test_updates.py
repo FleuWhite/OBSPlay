@@ -30,6 +30,9 @@ class UpdateManifestTests(unittest.TestCase):
             "sha256": hashlib.sha256(installer).hexdigest(),
             "size": len(installer),
             "notes": "Update test",
+            "app": "OBSPlay",
+            "channel": "stable",
+            "expires_at": "2999-01-01T00:00:00Z",
         }
         manifest["signature"] = base64.b64encode(
             key.sign(_canonical_payload(manifest))

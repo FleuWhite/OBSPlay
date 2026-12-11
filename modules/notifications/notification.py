@@ -10,7 +10,6 @@ plain information.
 """
 from __future__ import annotations
 
-import ctypes
 import math
 import time
 from typing import Callable
@@ -21,6 +20,7 @@ from PyQt6.QtGui import QPainter, QColor, QPen, QPainterPath, QFont, QFontMetric
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from ui import anim, glyphs, tokens as T
+from core import winapi as _winapi
 
 # ------------------------------------------------------------------
 # Design constants
@@ -43,23 +43,6 @@ _TONES = {
     "grey":  (T.white(20), T.qc(T.TEXT_2)),
 }
 
-# ------------------------------------------------------------------
-# Win32 click-through
-# ------------------------------------------------------------------
-_GWL_EXSTYLE  = -20
-_WS_EX_LAYERED    = 0x00080000
-_WS_EX_TRANSPARENT = 0x00000020
-_WS_EX_TOOLWINDOW  = 0x00000080
-_WS_EX_NOACTIVATE  = 0x08000000
-
-
-def _apply_click_through(hwnd: int) -> None:
-    try:
-        ex = ctypes.windll.user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-        ex |= _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE
-        ctypes.windll.user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, ex)
-    except Exception:
-        pass
 
 
 # ------------------------------------------------------------------
@@ -76,6 +59,8 @@ _EVENT_MAP: dict[str, tuple[str, str, str]] = {
     "obs.disconnected":          ("OBS disconnected",      "amber", "spinner"),
     "obs.aac_switched":          ("App audio",             "grey",  "music"),
     "obs.file_organized":        ("File organized",        "grey",  "folder"),
+    "obs.mic_restored":          ("Microphone restored",   "lime",  "mic"),
+    "obs.mic_drifted":           ("Pinned mic offline",    "amber", "mic"),
     "gallery.compress_done":     ("Export finished",       "lime",  "download"),
     "gallery.trim_done":         ("Export finished",       "lime",  "download"),
     "gallery.frame_saved":       ("Frame saved",           "grey",  "camera"),
@@ -167,7 +152,7 @@ class NotificationWidget(QWidget):
 
     def show(self) -> None:
         super().show()
-        _apply_click_through(int(self.winId()))
+        _winapi.apply_click_through(int(self.winId()))
         self._born = time.monotonic()
         self._frame.start()
 
