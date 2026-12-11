@@ -61,16 +61,16 @@ class TrackNamesTests(unittest.TestCase):
                          ["Desktop + Mic", "Discord"])
 
     def test_snapshot_survives_rerouting_and_exports_inherit(self):
-        track_names.snapshot(self.ws, r"D:\clips\Replay 2026-10-31 12-32-29.mp4")
+        track_names.snapshot(self.ws, r"D:\clips\Replay 2000-01-01 12-00-00.mp4")
         self.ws.routing["Discord"] = {4}
         track_names.refresh(self.ws)
 
         # moved by Smart Folders: same name, other folder
-        self.assertEqual(track_names.labels_for(r"E:\Game\Replay 2026-10-31 12-32-29.mp4")[2],
+        self.assertEqual(track_names.labels_for(r"E:\Game\Replay 2000-01-01 12-00-00.mp4")[2],
                          "Discord")
         # a trim of it, second copy
         self.assertEqual(
-            track_names.labels_for(r"E:\trimmed\Replay 2026-10-31 12-32-29_trimmed_1.mp4")[2],
+            track_names.labels_for(r"E:\trimmed\Replay 2000-01-01 12-00-00_trimmed_1.mp4")[2],
             "Discord")
         # a clip with no snapshot uses the current routing
         self.assertEqual(track_names.labels_for(r"D:\old.mp4")[3], "Desktop + Discord")

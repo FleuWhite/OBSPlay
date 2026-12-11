@@ -45,7 +45,7 @@ py -3.11 obsplay.py --test   # fire every notification for a visual check
   `tools/make_update_manifest.py` (ask the owner for the key passphrase) and
   `gh release upload vX.Y.Z obsplay-update.json`. If there is no new release
   within 90 days, re-sign the manifest or clients will reject it.
-- Private key: `C:\Users\fleux\keys\obsplay_update.pem`, encrypted with the
+- Private key: `%USERPROFILE%\keys\obsplay_update.pem`, encrypted with the
   owner's passphrase, ACL limited to the owner's account. Never committed;
   uploading it to GitHub Actions Secrets needs separate explicit permission
   from the owner.
@@ -416,7 +416,7 @@ from `vendor/bin`.
 UI checks still use offscreen runs:
 ```python
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
-sys.path.insert(0, r"D:\projects\OBSPlay")
+sys.path.insert(0, REPO_ROOT)  # path to this checkout
 ```
 run with `py -3.11`. Covered this way: overlay <-> player linkage, fullscreen,
 the export tile, queue and cancel, SAFE-01, sorting, rename, frame export,

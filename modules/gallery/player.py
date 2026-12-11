@@ -2822,7 +2822,7 @@ class VideoPlayer(QWidget):
 
     def _add_stream_meta(self) -> None:
         """Resolution and frame rate join the meta line once the media is
-        loaded (the mockup's "Valorant · 0:42 · 1920×1080 · 60 fps · 61 MB")."""
+        loaded (the mockup's "Some Game · 0:42 · 1920×1080 · 60 fps · 61 MB")."""
         try:
             md = self._player.metaData()
             res = md.value(QMediaMetaData.Key.Resolution)

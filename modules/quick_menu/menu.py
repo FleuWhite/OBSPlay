@@ -1609,7 +1609,7 @@ def _fmt_db(muted: bool, mul: float, db: float) -> str:
 
 
 def _short_device_name(name: str) -> str:
-    """Trim redundant Windows prefixes like 'Microphone (HyperX QuadCast)' -> 'HyperX QuadCast'."""
+    """Trim redundant Windows prefixes like 'Microphone (USB Audio Device)' -> 'USB Audio Device'."""
     s = (name or "").strip()
     if s.startswith("Microphone (") and s.endswith(")") and len(s) > 14:
         return s[len("Microphone ("):-1].strip()

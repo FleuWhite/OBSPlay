@@ -2105,7 +2105,7 @@ class GalleryPanel(QWidget):
             room = (_WIDTH - 2 * _PAD - self._seg.sizeHint().width() - 16) - chip_w(star_text)
             used = 0
             for name, n in [("All", total)] + [(g, counts[g]) for g in games]:
-                # "Minecraft 26.3 - Singleplayer" -> "Minecraft 26.3…"; the
+                # "Some Game 1.2 - Singleplayer" -> "Some Game 1.2…"; the
                 # full name is in the tooltip and the search finds it.
                 label = fm.elidedText(name, Qt.TextElideMode.ElideRight, 78)
                 text = f"{label}  {n}"

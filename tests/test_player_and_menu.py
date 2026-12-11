@@ -292,7 +292,7 @@ class PlayerAndMenuTests(unittest.TestCase):
                         "device_name": "Default",
                         "devices": [
                             {"id": "default", "name": "Default", "enabled": True},
-                            {"id": "dev-hyperx", "name": "Microphone (HyperX QuadCast)", "enabled": True},
+                            {"id": "dev-usb-mic", "name": "Microphone (USB Audio Device)", "enabled": True},
                         ],
                     },
                     {
@@ -332,8 +332,8 @@ class PlayerAndMenuTests(unittest.TestCase):
             cfg = Config(os.path.join(tmp, "config.json"))
             cfg.update("audio", {
                 "pinned_mic_input": "Mic/Aux",
-                "pinned_mic_id": "dev-hyperx",
-                "pinned_mic_name": "Microphone (HyperX QuadCast)",
+                "pinned_mic_id": "dev-usb-mic",
+                "pinned_mic_name": "Microphone (USB Audio Device)",
                 "auto_restore_mic": True,
             })
             cfg.save()
@@ -348,13 +348,13 @@ class PlayerAndMenuTests(unittest.TestCase):
             mod = QuickMenuModule(cfg, bus, obs)
             mod.start()
             try:
-                # 1) Mic drifted to "default" while pinned HyperX is available -> auto-restores
+                # 1) Mic drifted to "default" while pinned USB mic is available -> auto-restores
                 inputs = obs.audio_inputs()
                 did_restore = mod._check_mic_guard(inputs)
                 self.assertTrue(did_restore)
-                self.assertEqual(obs.device_calls, [("Mic/Aux", "dev-hyperx")])
+                self.assertEqual(obs.device_calls, [("Mic/Aux", "dev-usb-mic")])
                 self.assertEqual(len(restored_events), 1)
-                self.assertEqual(inputs[0]["device_id"], "dev-hyperx")
+                self.assertEqual(inputs[0]["device_id"], "dev-usb-mic")
 
                 # 2) Push to card, verify mic controls belong strictly to Mic row
                 mod._widget.set_connected(True)
