@@ -172,6 +172,10 @@ https://claude.ai/artifact/Yc7hKrcHtNqU4y9Hv3Bfve (Claude Design).
 - Save replay reserves the same label and shortcut/status slots in idle,
   saving and saved states. The saving arc morphs into the check without
   recentering the label.
+- Audio level bars and peak markers use a visual-only envelope on the shared
+  menu frame clock. OBS packets update targets, never painted positions;
+  attack/release interpolation is time-based and stale inputs fade to zero.
+  This must not change OBS volume, capture, or recorded audio.
 - Modules are imported **before** `QApplication`: no `T.font()` /
   `T.css_font()` at module or class level, because `QFontDatabase` without an
   application crashes the process.

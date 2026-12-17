@@ -1796,15 +1796,21 @@ class _AudioFader(QWidget):
 
 
 class _AudioLevelMeter(QWidget):
-    """Live OBS VU level bar (-60..0 dB) with instant attack and smooth decay."""
+    """Visual-only OBS VU envelope (-60..0 dB), stepped by the menu clock."""
 
-    _DECAY_PER_S = 2.1
+    _ATTACK_S = 0.045
+    _RELEASE_S = 0.18
+    _INPUT_TIMEOUT_S = 0.20
+    _PEAK_ATTACK_S = 0.030
     _PEAK_HOLD_S = 0.45
     _PEAK_DECAY_PER_S = 1.1
 
     def __init__(self) -> None:
         super().__init__()
+        self._target = 0.0
+        self._last_input_at: float | None = None
         self._level = 0.0        # displayed 0..1
+        self._peak_target = 0.0
         self._peak = 0.0         # peak hold 0..1
         self._peak_until = 0.0
         self._muted = False
@@ -1819,30 +1825,44 @@ class _AudioLevelMeter(QWidget):
 
     def push_level(self, mul: float) -> None:
         val = _mul_to_meter(mul)
-        if val >= self._level:
-            self._level = val
-            self.update()
         now = time.monotonic()
-        if val >= self._peak:
-            self._peak = val
+        self._target = val
+        self._last_input_at = now
+        if val >= self._peak_target:
+            self._peak_target = val
             self._peak_until = now + self._PEAK_HOLD_S
-            self.update()
 
     def reset(self) -> None:
-        if self._level > 0.0 or self._peak > 0.0:
-            self._level = 0.0
-            self._peak = 0.0
+        changed = self._level > 0.0 or self._peak > 0.0
+        self._target = self._level = self._peak_target = self._peak = 0.0
+        self._last_input_at = None
+        self._peak_until = 0.0
+        if changed:
             self.update()
 
     def tick(self, dt: float) -> None:
-        changed = False
-        if self._level > 0.0:
-            self._level = max(0.0, self._level - self._DECAY_PER_S * dt)
-            changed = True
-        if self._peak > 0.0 and time.monotonic() >= self._peak_until:
-            self._peak = max(self._level, self._peak - self._PEAK_DECAY_PER_S * dt)
-            changed = True
-        if changed:
+        now = time.monotonic()
+        dt = max(0.0, dt)
+        if (self._last_input_at is not None
+                and now - self._last_input_at > self._INPUT_TIMEOUT_S):
+            self._target = 0.0
+
+        previous = self._level, self._peak
+        # Follow the newest sample rather than draining between OBS packets.
+        # Exponential interpolation keeps the response independent of refresh rate.
+        tau = self._ATTACK_S if self._target > self._level else self._RELEASE_S
+        self._level += (self._target - self._level) * -math.expm1(-dt / tau)
+        if self._target == 0.0 and self._level < 0.001:
+            self._level = 0.0
+
+        if now >= self._peak_until:
+            self._peak_target = max(
+                self._level, self._peak_target - self._PEAK_DECAY_PER_S * dt)
+        self._peak += (self._peak_target - self._peak) * -math.expm1(-dt / self._PEAK_ATTACK_S)
+        self._peak = max(self._level, self._peak)
+        if self._peak_target == 0.0 and self._peak < 0.001:
+            self._peak = 0.0
+        if (self._level, self._peak) != previous:
             self.update()
 
     def paintEvent(self, _) -> None:

@@ -1,7 +1,7 @@
 """Single source of truth for product and release metadata."""
 
 APP_NAME = "OBSPlay"
-APP_VERSION = "0.2.2"
+APP_VERSION = "0.2.3"
 PUBLISHER = "OBSPlay Project"
 REPOSITORY_URL = "https://github.com/FleuWhite/OBSPlay"
 

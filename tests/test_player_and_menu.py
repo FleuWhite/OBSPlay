@@ -17,7 +17,7 @@ from core.config import Config
 from core.event_bus import EventBus
 from modules.gallery import player as player_mod
 from modules.gallery.player import VideoPlayer
-from modules.quick_menu.menu import QuickMenuWidget, _PrimaryButton, _ReplayCard
+from modules.quick_menu.menu import QuickMenuWidget, _AudioLevelMeter, _PrimaryButton, _ReplayCard
 from modules.quick_menu.module import QuickMenuModule
 from ui import anim
 
@@ -79,6 +79,80 @@ class PlayerAndMenuTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._app.processEvents()
+
+    def test_audio_meter_moves_between_samples_without_jumping_or_sawtooth(self) -> None:
+        meter = _AudioLevelMeter()
+        try:
+            with patch('modules.quick_menu.menu.time.monotonic') as clock:
+                clock.return_value = 10.0
+                meter.push_level(0.25)
+                self.assertEqual((meter._level, meter._peak), (0.0, 0.0))
+                meter.tick(0.01)
+                self.assertGreater(meter._level, 0.0)
+                self.assertLess(meter._level, 0.3)
+                self.assertLess(meter._peak, 0.3)
+                settled = []
+                for frame in range(1, 201):
+                    clock.return_value = 10.0 + frame * 0.01
+                    if frame % 5 == 0:
+                        before = meter._level, meter._peak
+                        meter.push_level(0.25)
+                        self.assertEqual((meter._level, meter._peak), before)
+                    meter.tick(0.01)
+                    if frame > 150:
+                        settled.append(meter._level)
+                self.assertGreater(min(settled), 0.75)
+                self.assertLess(max(settled) - min(settled), 0.001)
+        finally:
+            meter.deleteLater()
+
+    def test_audio_meter_fades_when_samples_stop_and_reset_clears_targets(self) -> None:
+        meter = _AudioLevelMeter()
+        try:
+            with patch('modules.quick_menu.menu.time.monotonic') as clock:
+                clock.return_value = 10.0
+                meter.push_level(1.0)
+                meter.tick(0.1)
+                high = meter._level
+                self.assertGreater(high, 0.8)
+                clock.return_value = 10.3
+                meter.tick(0.01)
+                self.assertGreater(meter._level, 0.0)
+                self.assertLess(meter._level, high)
+                for frame in range(1, 201):
+                    clock.return_value = 10.3 + frame * 0.01
+                    meter.tick(0.01)
+                self.assertEqual((meter._level, meter._peak), (0.0, 0.0))
+                meter.push_level(1.0)
+                meter.tick(0.01)
+                meter.reset()
+                meter.tick(0.1)
+                self.assertEqual((meter._level, meter._peak), (0.0, 0.0))
+        finally:
+            meter.deleteLater()
+
+    def test_audio_meter_response_does_not_depend_on_refresh_rate(self) -> None:
+        responses = []
+        for hz in (60, 120, 240):
+            meter = _AudioLevelMeter()
+            try:
+                with patch('modules.quick_menu.menu.time.monotonic') as clock:
+                    clock.return_value = 10.0
+                    meter.push_level(1.0)
+                    for frame in range(hz // 10):
+                        clock.return_value = 10.0 + (frame + 1) / hz
+                        meter.tick(1.0 / hz)
+                    rising = meter._level
+                    meter.push_level(0.0)
+                    for frame in range(hz // 10):
+                        clock.return_value = 10.1 + (frame + 1) / hz
+                        meter.tick(1.0 / hz)
+                    responses.append((rising, meter._level))
+            finally:
+                meter.deleteLater()
+        for rising, falling in responses[1:]:
+            self.assertAlmostEqual(rising, responses[0][0], places=6)
+            self.assertAlmostEqual(falling, responses[0][1], places=6)
 
     def test_entrance_keeps_new_layout_after_content_grows(self) -> None:
         for finish in (False, True):
@@ -482,6 +556,8 @@ class PlayerAndMenuTests(unittest.TestCase):
                 self.assertEqual(obs.meters_calls[-1], True)
                 bus.emit("obs.volume_meters", levels={"Mic/Aux": 0.25, "Desktop Audio": 0.6})
                 self._app.processEvents()
+                card._last_tick = time.monotonic() - 0.1
+                card.tick_meters()
                 self.assertGreater(mic_row._meter._level, 0.5)
                 self.assertGreater(desk_row._meter._level, 0.8)
                 mod._on_menu_hidden()
