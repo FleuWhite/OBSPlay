@@ -582,8 +582,8 @@ class Disclosure(QWidget):
     """A header ("Advanced") that shows or hides the rows under it.
 
     ``about_to_toggle`` fires before the content changes size, so a parent
-    running ``anim.rise`` can settle first (rise restores the positions it
-    captured, which would be stale once the card grows)."""
+    running ``anim.rise`` can remove its graphics effects before the content
+    changes size."""
 
     about_to_toggle = pyqtSignal()
 
@@ -613,9 +613,7 @@ class Disclosure(QWidget):
         self.about_to_toggle.emit()
         self.content.setVisible(on)
         if on:
-            # rise() puts every row back where it was when it started.  Right
-            # now the card hasn't grown yet, so the rows sit squeezed into the
-            # old height — capturing that left them overlapping for good.
+            # Give the expanded content its new height before animating rows.
             anim.later(0, self, self._rise_rows)
 
     def _rise_rows(self) -> None:

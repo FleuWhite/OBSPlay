@@ -77,7 +77,9 @@ jobs:
           name: release-files
           path: release-files
 
-      - name: Publish release
+      # The encrypted signing key stays on the owner's machine. Keep the
+      # previous complete release as latest until its successor is signed.
+      - name: Prepare draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -86,5 +88,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             "release-files/installer/output/OBSPlay-Setup-$RELEASE_VERSION.exe" \
             "release-files/OBSPlay-$RELEASE_VERSION-source.zip" \
+            --draft \
             --generate-notes \
             --title "OBSPlay $RELEASE_VERSION"

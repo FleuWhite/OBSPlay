@@ -1117,8 +1117,7 @@ class SettingsWindow(QWidget):
         super().closeEvent(e)
 
     def resizeEvent(self, e) -> None:
-        # rise() restores the positions it saw at the start; a resize mid-way
-        # would leave them stale, so settle now and let the layout re-place.
+        # Remove entrance effects before resizing their rendered subtrees.
         if self._page_anims:
             self._stop_page_motion()
         super().resizeEvent(e)

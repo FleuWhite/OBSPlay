@@ -18,8 +18,8 @@ from __future__ import annotations
 import time
 from typing import Callable
 
-from PyQt6.QtCore import QEasingCurve, QObject, QPoint, QRect, Qt, QTimer
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QEasingCurve, QObject, QPoint, QPointF, QRect, Qt, QTimer
+from PyQt6.QtWidgets import QApplication, QGraphicsEffect
 
 _MIN_MS, _MAX_MS = 4, 17          # 240 Hz … 60 Hz
 _frame_ms: int | None = None
@@ -194,32 +194,58 @@ class Hover:
         self.w.update()
 
 
+class _RiseEffect(QGraphicsEffect):
+    """Translate the painted subtree without moving its layout-owned widget."""
+
+    def __init__(self, owner, dx: int, dy: int) -> None:
+        super().__init__(owner)
+        self.dx, self.dy = dx, dy
+        self.progress = 0.0
+
+    def boundingRectFor(self, rect):
+        return rect.united(rect.translated(self.dx, self.dy))
+
+    def draw(self, painter) -> None:
+        if self.progress <= 0.0:
+            return
+        pixmap, offset = self.sourcePixmap(
+            Qt.CoordinateSystem.LogicalCoordinates,
+            QGraphicsEffect.PixmapPadMode.NoPad)
+        if pixmap.isNull():
+            return
+        shift = QPointF(self.dx * (1.0 - self.progress),
+                        self.dy * (1.0 - self.progress))
+        painter.save()
+        painter.setOpacity(painter.opacity() * self.progress)
+        painter.drawPixmap(QPointF(offset) + shift, pixmap)
+        painter.restore()
+
+    def set_progress(self, progress: float) -> None:
+        self.progress = progress
+        self.update()
+
+
 def rise(widgets: list, dy: int = 14, ms: int = 480, stagger: int = 60,
          delay: int = 60, dx: int = 0,
          easing: QEasingCurve.Type = QEasingCurve.Type.OutCubic) -> Tween | None:
-    """Staggered entrance for widgets already laid out: each fades in while
-    sliding ``dy`` (or ``dx``) px into its place.
+    """Staggered entrance: each widget fades in while its painted content slides
+    ``dy`` (or ``dx``) px into its place.
 
-    The widgets stay in their layouts: the offset is applied with move() for
-    the duration and the laid-out position restored at the end, and the
-    opacity effect is removed again — effects re-render the whole subtree
-    offscreen and must not linger.  Call after the layout has settled (after
-    show(), or from a 0 ms singleShot).  Returns one handle; ``stop()`` on it
-    snaps everything back to its final state.
+    A temporary graphics effect owns the visual offset. Widget geometry stays
+    entirely with the layout, including when asynchronous content arrives or
+    the window resizes mid-flight. The effect is removed at the end because
+    rendering the subtree offscreen must not linger. Returns one handle;
+    ``stop()`` on it settles the appearance without changing geometry.
     """
     from PyQt6 import sip
-    from PyQt6.QtWidgets import QGraphicsOpacityEffect
 
     items = []
     for w in widgets:
         if w is None or sip.isdeleted(w) or not w.isVisible():
             continue
-        eff = QGraphicsOpacityEffect(w)
-        eff.setOpacity(0.0)
+        eff = _RiseEffect(w, dx, dy)
         w.setGraphicsEffect(eff)
-        base = w.pos()
-        w.move(base.x() + dx, base.y() + dy)
-        items.append((w, eff, base))
+        items.append((w, eff))
     if not items:
         return None
     total = delay + stagger * (len(items) - 1) + ms
@@ -230,17 +256,17 @@ def rise(widgets: list, dy: int = 14, ms: int = 480, stagger: int = 60,
         if done_flags[i]:
             return
         done_flags[i] = True
-        w, _eff, base = items[i]
+        w, eff = items[i]
         if not sip.isdeleted(w):
             try:
-                w.move(base)
-                w.setGraphicsEffect(None)
+                if w.graphicsEffect() is eff:
+                    w.setGraphicsEffect(None)
             except RuntimeError:
                 pass
 
     def step(p: float) -> None:
         t = p * total
-        for i, (w, eff, base) in enumerate(items):
+        for i, (w, eff) in enumerate(items):
             if done_flags[i]:
                 continue
             if sip.isdeleted(w):
@@ -255,13 +281,9 @@ def rise(widgets: list, dy: int = 14, ms: int = 480, stagger: int = 60,
             e = curve.valueForProgress(k)
             if not sip.isdeleted(eff):
                 try:
-                    eff.setOpacity(e)
+                    eff.set_progress(e)
                 except RuntimeError:
                     pass
-            try:
-                w.move(round(base.x() + dx * (1 - e)), round(base.y() + dy * (1 - e)))
-            except RuntimeError:
-                done_flags[i] = True
 
     def all_done() -> None:
         for i in range(len(items)):

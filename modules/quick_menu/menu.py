@@ -265,9 +265,11 @@ class _IconButton(_Pressable):
 
 
 class _PrimaryButton(_Pressable):
-    """Lime button.  ``busy`` runs a sweep across it; ``done`` shows a tick."""
+    """Fixed label and status slots; the busy arc morphs into the done tick."""
 
-    _POP_MS = 500
+    _MORPH_MS = 450
+    _ICON_SIZE = 18
+    _CONTENT_GAP = 10
 
     def __init__(self, text: str, hotkey: str = "", height: int = 52) -> None:
         super().__init__()
@@ -282,10 +284,9 @@ class _PrimaryButton(_Pressable):
         self._sweep = anim.precise_timer(self)
         self._sweep.timeout.connect(self.update)
         self._t0 = time.monotonic()
-        # "done" tick pop: scale .6 -> 1.12 -> 1 with a fade-in (mockup @pop)
-        self._pop_t = 1.0
-        self._pop_tw = None
-        self._pop_curve = QEasingCurve(_EXPO)
+        self._morph_t = 1.0
+        self._morph_tw = None
+        self._morph_angle = -90.0
 
     def set_hotkey(self, hotkey: str) -> None:
         self._keys.set(hotkey)
@@ -296,29 +297,36 @@ class _PrimaryButton(_Pressable):
 
     def set_state(self, state: str) -> None:
         prev, self._state = self._state, state
+        if prev == state:
+            return
+        if state == "done":
+            self._morph_angle = self._spinner_angle() if prev == "busy" else -90.0
         if state == "busy":
             self._t0 = time.monotonic()
             if self.isVisible():
                 self._sweep.start()
         else:
             self._sweep.stop()
-        if self._pop_tw is not None:
-            self._pop_tw.stop()
-            self._pop_tw = None
-        self._pop_t = 1.0
-        if state == "done" and prev != "done" and self.isVisible():
-            self._pop_t = 0.0
+        if self._morph_tw is not None:
+            self._morph_tw.stop()
+            self._morph_tw = None
+        self._morph_t = 1.0
+        if state == "done" and self.isVisible():
+            self._morph_t = 0.0
 
             def step(t: float) -> None:
-                self._pop_t = t
+                self._morph_t = t
                 self.update()
-            self._pop_tw = anim.tween(self._POP_MS, step, QEasingCurve.Type.Linear)
+            self._morph_tw = anim.tween(
+                self._MORPH_MS, step, QEasingCurve.Type.InOutCubic)
+        self.setAccessibleName({"idle": self._text, "busy": self._busy_text,
+                                "done": self._done_text}[state])
         self.update()
 
     def state(self) -> str:
         return self._state
 
-    # The sweep is per-frame work: only while the button is on screen.
+    # The spinner is per-frame work only while the button is on screen.
     def showEvent(self, _) -> None:
         if self._state == "busy":
             self._sweep.start()
@@ -326,24 +334,39 @@ class _PrimaryButton(_Pressable):
     def hideEvent(self, e) -> None:
         super().hideEvent(e)
         self._sweep.stop()
-        if self._pop_tw is not None:
-            self._pop_tw.stop()
-            self._pop_tw = None
-        self._pop_t = 1.0
+        if self._morph_tw is not None:
+            self._morph_tw.stop()
+            self._morph_tw = None
+        self._morph_t = 1.0
 
     def _keys_shown(self) -> bool:
         return self._state == "idle" and bool(self._keys.keys)
 
-    def _pop(self) -> tuple[float, float]:
-        """(scale, opacity) of the done tick."""
-        t = self._pop_t
-        if t >= 1.0:
-            return 1.0, 1.0
-        if t < 0.6:
-            k = self._pop_curve.valueForProgress(t / 0.6)
-            return 0.6 + 0.52 * k, k
-        k = self._pop_curve.valueForProgress((t - 0.6) / 0.4)
-        return 1.12 - 0.12 * k, 1.0
+    def _spinner_angle(self) -> float:
+        return -90.0 + ((time.monotonic() - self._t0) / 0.9 % 1.0) * 360.0
+
+    def _status_path(self) -> QPainterPath:
+        """Resample both shapes along their strokes for a continuous morph."""
+        morph = self._morph_t if self._state == "done" else 0.0
+        angle = self._morph_angle if self._state == "done" else self._spinner_angle()
+        start, joint, end = QPointF(3, 9), QPointF(7, 13), QPointF(15, 5)
+        first = math.hypot(joint.x() - start.x(), joint.y() - start.y())
+        second = math.hypot(end.x() - joint.x(), end.y() - joint.y())
+        path = QPainterPath()
+        for i in range(49):
+            u = i / 48.0
+            theta = math.radians(angle + 280.0 * u)
+            arc = QPointF(9 + 7 * math.cos(theta), 9 + 7 * math.sin(theta))
+            distance = u * (first + second)
+            tick = (start + (joint - start) * (distance / first)
+                    if distance <= first else
+                    joint + (end - joint) * ((distance - first) / second))
+            point = arc * (1.0 - morph) + tick * morph
+            if i == 0:
+                path.moveTo(point)
+            else:
+                path.lineTo(point)
+        return path
 
     def paintEvent(self, _) -> None:
         p = QPainter(self)
@@ -358,47 +381,32 @@ class _PrimaryButton(_Pressable):
             bg = _mix(bg, bg.darker(108), self._pv.v)
         p.fillPath(path, bg)
 
-        if self._state == "busy":
-            p.save()
-            p.setClipPath(path)
-            span = r.width() * 0.28
-            t = ((time.monotonic() - self._t0) / 0.9) % 1.0
-            x = -span + t * (r.width() + span * 2)
-            p.fillRect(QRectF(x, r.top(), span, r.height()), QColor(255, 255, 255, 95))
-            p.restore()
-
         p.setFont(self._font)
         p.setPen(T.qc(T.ON_LIME))
         fm = QFontMetrics(self._font)
-        if self._state == "idle":
-            tw = fm.horizontalAdvance(self._text)
-            kw = self._keys.width + 10 if self._keys_shown() else 0
-            x0 = (r.width() - tw - kw) / 2
-            p.drawText(QRectF(x0, r.top(), tw + 2, r.height()),
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                       self._text)
-            if kw:
-                self._keys.paint(p, int(x0 + tw + 10),
-                                 int(r.top() + (r.height() - _Keys.H) // 2))
-        elif self._state == "busy":
-            p.drawText(r, Qt.AlignmentFlag.AlignCenter, self._busy_text)
-        else:
-            tw = fm.horizontalAdvance(self._done_text)
-            x0 = (r.width() - tw - 26) / 2
-            tick = QRectF(x0, r.top() + (r.height() - 18) / 2, 18, 18)
-            s, a = self._pop()
+        # Reserve the longest label and the shortcut/icon slot in every state.
+        # A label change never recentres text or pushes its neighbour.
+        tw = max(fm.horizontalAdvance(text)
+                 for text in (self._text, self._busy_text, self._done_text))
+        sw = max(self._ICON_SIZE, self._keys.width)
+        x0 = r.left() + (r.width() - tw - self._CONTENT_GAP - sw) / 2
+        status_x = x0 + tw + self._CONTENT_GAP
+        text = {"idle": self._text, "busy": self._busy_text,
+                "done": self._done_text}[self._state]
+        p.drawText(QRectF(x0, r.top(), tw + 2, r.height()),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+        if self._keys_shown():
+            self._keys.paint(p, status_x + (sw - self._keys.width) / 2,
+                             r.top() + (r.height() - _Keys.H) / 2)
+        elif self._state != "idle":
             p.save()
-            if s != 1.0 or a != 1.0:
-                c = tick.center()
-                p.translate(c)
-                p.scale(s, s)
-                p.translate(-c)
-                p.setOpacity(a)
-            glyphs.draw(p, "check", tick, T.qc(T.ON_LIME), 2.6)
+            p.translate(status_x + (sw - self._ICON_SIZE) / 2,
+                        r.top() + (r.height() - self._ICON_SIZE) / 2)
+            p.setPen(QPen(T.qc(T.ON_LIME), 2.0, Qt.PenStyle.SolidLine,
+                          Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(self._status_path())
             p.restore()
-            p.drawText(QRectF(x0 + 26, r.top(), tw + 2, r.height()),
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                       self._done_text)
         p.end()
 
 
@@ -2855,12 +2863,6 @@ class QuickMenuWidget(QWidget):
         """Cards rise 16 px into place and fade in, one after another, while
         the panel slides in (mockup `.rise .d1–.d5`)."""
         self._end_reveal()
-        # anim.rise reads the laid-out positions: flush every pending layout
-        # first (show() and _refresh() may just have invalidated some), or a
-        # late relayout would hand the cards a different home mid-flight.
-        for _ in range(3):
-            QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
-            self.layout().activate()
         self._reveal = anim.rise(
             self._reveal_targets, dy=_RISE_DY, ms=_RISE_MS,
             stagger=_RISE_STAGGER, delay=_RISE_DELAY, easing=_EXPO)

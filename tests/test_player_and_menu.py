@@ -11,14 +11,15 @@ os.environ.setdefault("QT_QPA_FONTDIR", "C:/Windows/Fonts")
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPixmap
-from PyQt6.QtWidgets import QApplication, QWidget
+from PyQt6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from core.config import Config
 from core.event_bus import EventBus
 from modules.gallery import player as player_mod
 from modules.gallery.player import VideoPlayer
-from modules.quick_menu.menu import QuickMenuWidget, _ReplayCard
+from modules.quick_menu.menu import QuickMenuWidget, _PrimaryButton, _ReplayCard
 from modules.quick_menu.module import QuickMenuModule
+from ui import anim
 
 
 class _FakeMediaPlayer:
@@ -78,6 +79,106 @@ class PlayerAndMenuTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._app.processEvents()
+
+    def test_entrance_keeps_new_layout_after_content_grows(self) -> None:
+        for finish in (False, True):
+            with self.subTest(finish=finish):
+                host = QWidget()
+                layout = QVBoxLayout(host)
+                audio, recent = QWidget(), QWidget()
+                audio.setFixedHeight(50)
+                recent.setFixedHeight(80)
+                layout.addWidget(audio)
+                layout.addWidget(recent)
+                layout.addStretch()
+                host.resize(440, 700)
+                host.show()
+                self._app.processEvents()
+                handle = anim.rise([audio, recent], dy=16, ms=700)
+                try:
+                    # OBS audio arrives while the entrance is still running.
+                    audio.setFixedHeight(210)
+                    self._app.processEvents()
+                    expected = recent.pos()
+                    if finish:
+                        handle._step(handle.start_t + 2)
+                    else:
+                        handle.stop()
+                    self.assertEqual(recent.pos(), expected)
+                    self.assertGreater(recent.y(), audio.geometry().bottom())
+                    self.assertIsNone(recent.graphicsEffect())
+                finally:
+                    handle.stop()
+                    host.close()
+                    host.deleteLater()
+                    self._app.processEvents()
+
+    def test_save_replay_label_stays_in_place_across_states(self) -> None:
+        button = _PrimaryButton("Save replay", "alt+f10")
+        button.set_texts("Saving\u2026", "Saved")
+        button.resize(196, button.height())
+        button.show()
+        self._app.processEvents()
+        try:
+            left_edges = []
+            for state in ("idle", "busy", "done"):
+                button.set_state(state)
+                image = button.grab().toImage()
+                # All three labels start with S. Look at the painted glyphs
+                # in the left half, away from the shortcut/status icon.
+                dark = [x for x in range(8, image.width() // 2)
+                        for y in range(8, image.height() - 8)
+                        if max(image.pixelColor(x, y).getRgb()[:3]) < 80]
+                self.assertTrue(dark, state)
+                left_edges.append(min(dark))
+            self.assertEqual(left_edges, [left_edges[0]] * 3)
+        finally:
+            button.hide()
+            button.deleteLater()
+            self._app.processEvents()
+
+    def test_late_player_callbacks_cannot_show_orphan_controls(self) -> None:
+        vp, _ = self._make_player()
+        try:
+            vp._set_satellites(True)
+            self.assertTrue(vp._osd.isVisible())
+            vp.close_player(force=True)
+            # A zoom landing or queued fullscreen callback can run after
+            # ShareX takes focus and the linked overlay closes the player.
+            vp._after_zoom_in()
+            vp._set_satellites(True)
+            self._app.processEvents()
+            self.assertFalse(vp.isVisible())
+            self.assertFalse(vp._osd.isVisible())
+            self.assertTrue(all(not c.isVisible() for c in vp._corners))
+        finally:
+            vp.close_player(force=True)
+            vp.deleteLater()
+            self._app.processEvents()
+
+    def test_player_controls_follow_focus_and_do_not_wake_in_background(self) -> None:
+        vp, _ = self._make_player()
+        try:
+            vp._set_satellites(True)
+            with patch.object(vp, "isActiveWindow", return_value=False):
+                self._app.sendEvent(vp, QEvent(QEvent.Type.WindowDeactivate))
+                self.assertFalse(vp._osd.isVisible())
+                self.assertTrue(all(not c.isVisible() for c in vp._corners))
+                vp._set_satellites(True)
+                self.assertFalse(vp._osd.isVisible())
+                vp._fullscreen = True
+                vp._osd_wake()
+                self.assertFalse(vp._osd.isVisible())
+                self.assertNotEqual(vp._stack.cursor().shape(), Qt.CursorShape.BlankCursor)
+                vp._fullscreen = False
+            with patch.object(vp, "isActiveWindow", return_value=True):
+                self._app.sendEvent(vp, QEvent(QEvent.Type.WindowActivate))
+                self._app.processEvents()
+                self.assertTrue(vp._osd.isVisible())
+        finally:
+            vp.close_player(force=True)
+            vp.deleteLater()
+            self._app.processEvents()
 
     def test_escape_closes_windowed_player_and_returns_focus_to_side_menu(self) -> None:
         menu = QuickMenuWidget()
@@ -139,6 +240,11 @@ class PlayerAndMenuTests(unittest.TestCase):
 
     def test_fullscreen_mouse_move_wakes_hidden_controls(self) -> None:
         vp, _ = self._make_player()
+        # Offscreen Qt activates tool windows and drops focus when the OSD
+        # hides. Model the native no-activate windows in this focused test.
+        focus = patch.object(vp, "isActiveWindow", return_value=True)
+        focus.start()
+        self.addCleanup(focus.stop)
         try:
             vp._enter_fullscreen()
             vp._set_satellites(True)
@@ -245,7 +351,7 @@ class PlayerAndMenuTests(unittest.TestCase):
                 QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier))
             vp._begin_space_boost()
             self.assertEqual(fake.playbackRate(), 2.0)
-            vp.changeEvent(QEvent(QEvent.Type.WindowDeactivate))
+            self._app.sendEvent(vp, QEvent(QEvent.Type.WindowDeactivate))
             self.assertFalse(vp._space_down)
             self.assertFalse(vp._space_boosted)
             self.assertEqual(fake.playbackRate(), 1.5)

@@ -2250,6 +2250,12 @@ class _PlayerAppFilter(QObject):
         if not owner.isVisible():
             return False
         etype = event.type()
+        if obj is owner:
+            if etype == QEvent.Type.WindowDeactivate:
+                owner._cancel_space_hold()
+                owner._sync_satellites()
+            elif etype in (QEvent.Type.WindowActivate, QEvent.Type.WindowStateChange):
+                _anim.later(0, owner, owner._sync_satellites)
         if etype == QEvent.Type.KeyPress:
             if (event.key() == Qt.Key.Key_Space
                     and not (event.modifiers() & (
@@ -2729,7 +2735,7 @@ class VideoPlayer(QWidget):
         self._fs_mouse_poll.start()
         self.raise_()
         self.activateWindow()
-        QTimer.singleShot(0, lambda: self._set_satellites(True))
+        _anim.later(0, self, lambda: self._set_satellites(True))
 
     def _exit_fullscreen(self) -> None:
         if not self._fullscreen:
@@ -2748,7 +2754,7 @@ class VideoPlayer(QWidget):
         self._set_video_cursor_hidden(False)
         self.raise_()
         self.activateWindow()
-        QTimer.singleShot(0, lambda: self._set_satellites(True))
+        _anim.later(0, self, lambda: self._set_satellites(True))
 
     def _on_escape(self) -> None:
         """Esc steps back one level: fullscreen -> trim selection -> close player."""
@@ -2968,13 +2974,15 @@ class VideoPlayer(QWidget):
         else:
             self._fade_window(1.0, 0)
             self.show()
-            QTimer.singleShot(0, lambda: self.isVisible() and self._set_satellites(True))
+            _anim.later(0, self, lambda: self._set_satellites(True))
         self.raise_()
         self.activateWindow()
         self.preview_changed.emit(video.get("path", ""))
 
     def _after_zoom_in(self) -> None:
         """The ghost has landed exactly on the window: show the real one."""
+        if not self.isVisible():
+            return
         self._fade_window(1.0, 0)
         self._set_satellites(True)
 
@@ -3003,11 +3011,31 @@ class VideoPlayer(QWidget):
         """Show the OSD (and, windowed, the corner masks) — only while the
         player itself is fully on screen; the zoom ghost owns the screen
         until then."""
-        self._satellites_on = on
-        if not on:
-            self._osd.hide()
-            for c in self._corners:
-                c.hide()
+        # Queued fullscreen/zoom callbacks may arrive after focus loss has
+        # closed the linked overlay. Owned tool windows can show independently
+        # of a hidden owner, so check the player at every entry point.
+        self._satellites_on = on and self.isVisible()
+        self._sync_satellites()
+
+    def _satellites_allowed(self) -> bool:
+        # Some Qt platform plugins activate an owned tool despite the
+        # no-activate flags. Moving focus inside this group keeps it alive.
+        active = (self.isActiveWindow()
+                  or QApplication.activeWindow() in [self._osd, *self._corners])
+        return (self._satellites_on and self.isVisible()
+                and active and not self.isMinimized())
+
+    def _hide_satellites(self) -> None:
+        self._osd_timer.stop()
+        self._osd.hide()
+        for c in self._corners:
+            c.hide()
+        self._edit_panel._card.hide()
+        self._set_video_cursor_hidden(False)
+
+    def _sync_satellites(self) -> None:
+        if not self._satellites_allowed():
+            self._hide_satellites()
             return
         self._place_satellites()
         self._osd.show()
@@ -3084,6 +3112,9 @@ class VideoPlayer(QWidget):
         """Fullscreen: controls and cursor step aside after 2 s of stillness."""
         if not self._fullscreen:
             return
+        if not self._satellites_allowed():
+            self._hide_satellites()
+            return
         if self._osd.underMouse() or self._scrubbing:
             self._osd_timer.start()
             return
@@ -3091,7 +3122,7 @@ class VideoPlayer(QWidget):
         self._set_video_cursor_hidden(True)
 
     def _osd_wake(self) -> None:
-        if self._fullscreen and self._satellites_on:
+        if self._fullscreen and self._satellites_allowed():
             self._last_fs_cursor_pos = QCursor.pos()
             if not self._osd.isVisible():
                 self._place_satellites()
@@ -3791,11 +3822,6 @@ class VideoPlayer(QWidget):
             return
         if self._base_h > 0:
             self._layout_window()
-
-    def changeEvent(self, event) -> None:
-        if event.type() == QEvent.Type.WindowDeactivate:
-            self._cancel_space_hold()
-        super().changeEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self._stack and event.type() in (QEvent.Type.Resize, QEvent.Type.Move):

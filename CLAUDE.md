@@ -40,11 +40,14 @@ py -3.11 obsplay.py --test   # fire every notification for a visual check
   repository is public; the feed is the `obsplay-update.json` asset of the
   latest release (`releases/latest/download/...`).
 - Releasing: bump `APP_VERSION`, push a `vX.Y.Z` tag; the release workflow
-  builds and publishes the installer and the source zip. CI does **not** sign
-  the manifest: download the installer from the release, sign locally with
-  `tools/make_update_manifest.py` (ask the owner for the key passphrase) and
-  `gh release upload vX.Y.Z obsplay-update.json`. If there is no new release
-  within 90 days, re-sign the manifest or clients will reject it.
+  builds a draft containing the installer and source zip. CI does **not** sign
+  the manifest: download the installer from the draft, sign locally with
+  `tools/make_update_manifest.py` (ask the owner for the key passphrase), verify
+  it with `core.updates.parse_signed_feed`, and upload `obsplay-update.json`.
+  Only then publish the draft with `gh release edit vX.Y.Z --draft=false --latest`.
+  Publishing without the manifest breaks `releases/latest/download/...` for
+  every installed client. If there is no new release within 90 days, re-sign
+  the manifest or clients will reject it.
 - Private key: `%USERPROFILE%\keys\obsplay_update.pem`, encrypted with the
   owner's passphrase, ACL limited to the owner's account. Never committed;
   uploading it to GitHub Actions Secrets needs separate explicit permission
@@ -163,6 +166,12 @@ https://claude.ai/artifact/Yc7hKrcHtNqU4y9Hv3Bfve (Claude Design).
   PyQt6 does not allow replacing `QAnimationDriver`). Everything is computed
   from time, not frame count; `on_done` is reliable, so `singleShot(dur + 20)`
   hacks are not needed.
+- `anim.rise` translates and fades the painted subtree through a temporary
+  graphics effect. It never moves layout-owned widgets or restores cached
+  positions: OBS audio inputs and clip rows can arrive during the entrance.
+- Save replay reserves the same label and shortcut/status slots in idle,
+  saving and saved states. The saving arc morphs into the check without
+  recentering the label.
 - Modules are imported **before** `QApplication`: no `T.font()` /
   `T.css_font()` at module or class level, because `QFontDatabase` without an
   application crashes the process.
@@ -285,6 +294,9 @@ same.
   zoom they are enabled in `_after_zoom_in`, and the ghost snapshot
   (`_snapshot`) already contains them. In fullscreen the OSD and cursor hide
   after 2 s without movement (`_osd_idle` / `_osd_wake`).
+  Satellites also follow player activation and visibility: a late zoom or
+  fullscreen callback must never show them over a closed player. Activation
+  events are handled in `_PlayerAppFilter`, not `changeEvent`.
 - The video area takes the clip's aspect ratio (`_aspect` from the thumbnail,
   1.2–2.6) with 20/18 px margins; fullscreen drops the margins.
 - Each track's waveform is normalized to its own peak (`_WaveformView._gain`,
