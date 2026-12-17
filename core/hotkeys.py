@@ -1,5 +1,5 @@
 """
-Global hotkeys via Win32 RegisterHotKey.
+Global hotkeys via Win32 RegisterHotKey with a keyboard-hook conflict fallback.
 
 Generalised out of the quick-menu module so OBSPlay can own the ShadowPlay-style
 bindings (save replay, toggle recording) as well as its own overlay toggle.
@@ -27,12 +27,30 @@ MOD_NOREPEAT = 0x4000
 
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
+WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
+WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0104, 0x0105
+_WH_KEYBOARD_LL = 13
+_ERROR_HOTKEY_ALREADY_REGISTERED = 1409
 _PM_NOREMOVE = 0x0000
 
 _ASFW_ANY = 0xFFFFFFFF
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+class _KeyboardEvent(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", ctypes.wintypes.DWORD),
+        ("scanCode", ctypes.wintypes.DWORD),
+        ("flags", ctypes.wintypes.DWORD),
+        ("time", ctypes.wintypes.DWORD),
+        ("dwExtraInfo", ctypes.wintypes.WPARAM),
+    ]
+
+
+_KeyboardProc = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, ctypes.c_int, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM)
 
 _user32.RegisterHotKey.argtypes = [
     ctypes.wintypes.HWND, ctypes.c_int, ctypes.wintypes.UINT, ctypes.wintypes.UINT,
@@ -57,8 +75,22 @@ _user32.PostThreadMessageW.argtypes = [
 _user32.PostThreadMessageW.restype = ctypes.wintypes.BOOL
 _user32.AllowSetForegroundWindow.argtypes = [ctypes.wintypes.DWORD]
 _user32.AllowSetForegroundWindow.restype = ctypes.wintypes.BOOL
+_user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+_user32.GetAsyncKeyState.restype = ctypes.c_short
+_user32.SetWindowsHookExW.argtypes = [
+    ctypes.c_int, _KeyboardProc, ctypes.wintypes.HINSTANCE, ctypes.wintypes.DWORD,
+]
+_user32.SetWindowsHookExW.restype = ctypes.wintypes.HANDLE
+_user32.CallNextHookEx.argtypes = [
+    ctypes.wintypes.HANDLE, ctypes.c_int, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM,
+]
+_user32.CallNextHookEx.restype = ctypes.c_ssize_t
+_user32.UnhookWindowsHookEx.argtypes = [ctypes.wintypes.HANDLE]
+_user32.UnhookWindowsHookEx.restype = ctypes.wintypes.BOOL
 _kernel32.GetCurrentThreadId.argtypes = []
 _kernel32.GetCurrentThreadId.restype = ctypes.wintypes.DWORD
+_kernel32.GetModuleHandleW.argtypes = [ctypes.wintypes.LPCWSTR]
+_kernel32.GetModuleHandleW.restype = ctypes.wintypes.HMODULE
 
 _VK_LETTERS = {c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"}
 _VK_DIGITS = {str(n): 0x30 + n for n in range(10)}
@@ -107,6 +139,10 @@ class HotkeyManager:
         self._thread: threading.Thread | None = None
         self._thread_id = 0
         self._ready = threading.Event()
+        self._fallback: dict[tuple[int, int], int] = {}
+        self._held: set[int] = set()
+        self._hook = None
+        self._hook_proc = None  # Keep the ctypes callback alive until unhooked.
 
     # ------------------------------------------------------------------ registration
 
@@ -117,6 +153,9 @@ class HotkeyManager:
             print(f"[Hotkeys] could not parse '{hotkey}'")
             return False
         modifiers, vk = parsed
+        if any((m & ~MOD_NOREPEAT, key) == parsed for _, m, key in self._pending):
+            print(f"[Hotkeys] '{name or hotkey}' duplicates an existing binding")
+            return False
         HotkeyManager._NEXT_ID += 1
         hotkey_id = HotkeyManager._NEXT_ID
         self._bindings[hotkey_id] = (name or hotkey, callback)
@@ -129,6 +168,7 @@ class HotkeyManager:
     def start(self) -> None:
         if self._thread is not None or not self._pending:
             return
+        self._ready.clear()
         self._thread = threading.Thread(target=self._pump, daemon=True, name="Hotkeys")
         self._thread.start()
         self._ready.wait(timeout=2.0)
@@ -145,6 +185,55 @@ class HotkeyManager:
 
     # ------------------------------------------------------------------ pump thread
 
+    def _modifiers(self) -> int:
+        modifiers = 0
+        for flag, keys in ((MOD_ALT, (0x12,)), (MOD_CONTROL, (0x11,)),
+                           (MOD_SHIFT, (0x10,)), (MOD_WIN, (0x5B, 0x5C))):
+            if any(_user32.GetAsyncKeyState(key) & 0x8000 for key in keys):
+                modifiers |= flag
+        return modifiers
+
+    def _keyboard_event(self, code: int, message: int, address: int) -> int:
+        """Only claim failed bindings. Dispatch work through the pump queue.
+
+        A matching key-down and its repeats/key-up are consumed so a recorder
+        that already registered the shortcut cannot execute it as well. Other
+        keystrokes pass straight through; no key history or text is retained.
+        """
+        if code >= 0:
+            try:
+                vk = ctypes.cast(address, ctypes.POINTER(_KeyboardEvent)).contents.vkCode
+                if message in (WM_KEYUP, WM_SYSKEYUP):
+                    if vk in self._held:
+                        self._held.discard(vk)
+                        return 1
+                elif message in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    if vk in self._held:
+                        return 1
+                    hotkey_id = self._fallback.get((self._modifiers(), vk))
+                    if hotkey_id is not None and _user32.PostThreadMessageW(
+                            self._thread_id, WM_HOTKEY, hotkey_id, 0):
+                        self._held.add(vk)
+                        return 1
+            except Exception:
+                # A hook must never raise through ctypes into Windows.
+                pass
+        return int(_user32.CallNextHookEx(self._hook, code, message, address))
+
+    def _install_fallback(self) -> None:
+        if not self._fallback:
+            return
+        self._hook_proc = _KeyboardProc(self._keyboard_event)
+        self._hook = _user32.SetWindowsHookExW(
+            _WH_KEYBOARD_LL, self._hook_proc, _kernel32.GetModuleHandleW(None), 0)
+        if not self._hook:
+            print(f"[Hotkeys] conflict fallback failed: Win32 {ctypes.get_last_error()}")
+            self._hook_proc = None
+            self._fallback.clear()
+        else:
+            for hotkey_id in self._fallback.values():
+                print(f"[Hotkeys] '{self._bindings[hotkey_id][0]}' uses conflict fallback")
+
     def _pump(self) -> None:
         self._thread_id = int(_kernel32.GetCurrentThreadId())
 
@@ -154,32 +243,41 @@ class HotkeyManager:
         _user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, _PM_NOREMOVE)
 
         registered: list[int] = []
-        for hotkey_id, modifiers, vk in self._pending:
-            if _user32.RegisterHotKey(None, hotkey_id, modifiers, vk):
-                registered.append(hotkey_id)
-            else:
-                name = self._bindings.get(hotkey_id, ("?", None))[0]
-                print(f"[Hotkeys] '{name}' is already taken by another application")
+        try:
+            for hotkey_id, modifiers, vk in self._pending:
+                if _user32.RegisterHotKey(None, hotkey_id, modifiers, vk):
+                    registered.append(hotkey_id)
+                elif ctypes.get_last_error() == _ERROR_HOTKEY_ALREADY_REGISTERED:
+                    self._fallback[(modifiers & ~MOD_NOREPEAT, vk)] = hotkey_id
+                else:
+                    name = self._bindings[hotkey_id][0]
+                    print(f"[Hotkeys] '{name}' failed: Win32 {ctypes.get_last_error()}")
+            self._install_fallback()
+            self._ready.set()
 
-        self._ready.set()
-
-        while True:
-            result = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-            if result in (0, -1):   # WM_QUIT or error
-                break
-            if msg.message != WM_HOTKEY:
-                continue
-            binding = self._bindings.get(msg.wParam)
-            if binding is None:
-                continue
-            # WM_HOTKEY counts as user input, so right now this process is
-            # allowed to take the foreground. Hand that right to the whole
-            # process so the Qt thread can still raise a window afterwards.
-            _user32.AllowSetForegroundWindow(_ASFW_ANY)
-            try:
-                binding[1]()
-            except Exception as exc:
-                print(f"[Hotkeys] handler for '{binding[0]}' failed: {exc}")
-
-        for hotkey_id in registered:
-            _user32.UnregisterHotKey(None, hotkey_id)
+            while True:
+                result = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if result in (0, -1):   # WM_QUIT or error
+                    break
+                if msg.message != WM_HOTKEY:
+                    continue
+                binding = self._bindings.get(msg.wParam)
+                if binding is None:
+                    continue
+                # Both RegisterHotKey and the hook represent user input. Hand
+                # foreground permission to the Qt thread before it raises UI.
+                _user32.AllowSetForegroundWindow(_ASFW_ANY)
+                try:
+                    binding[1]()
+                except Exception as exc:
+                    print(f"[Hotkeys] handler for '{binding[0]}' failed: {exc}")
+        finally:
+            if self._hook:
+                _user32.UnhookWindowsHookEx(self._hook)
+                self._hook = None
+            self._hook_proc = None
+            self._fallback.clear()
+            self._held.clear()
+            for hotkey_id in registered:
+                _user32.UnregisterHotKey(None, hotkey_id)
+            self._ready.set()

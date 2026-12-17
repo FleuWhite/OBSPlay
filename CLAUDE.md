@@ -84,7 +84,7 @@ core/
   obs_backup.py             # transactional snapshot/restore of OBS config
   fileops.py                # free_path / move_file: moves without shutil.move
   event_bus.py              # synchronous event bus
-  hotkeys.py                # global hotkeys via RegisterHotKey
+  hotkeys.py                # RegisterHotKey + keyboard-hook fallback for conflicts
   single_instance.py        # named mutex
   tray.py, paths.py, winapi.py, autostart.py
 modules/
@@ -234,6 +234,17 @@ The quick menu and gallery panels close when they lose focus (`_poll_focus`,
   a window;
 - `set_drag_active()` / `set_modal_active()` pause auto-close during DnD or a
   modal sheet inside the overlay.
+
+## Global hotkey conflicts
+
+`core.hotkeys.HotkeyManager` first uses `RegisterHotKey`. NVIDIA Overlay can
+already own Alt+F9/F10 even when Instant Replay is off. On Win32 error 1409,
+the manager installs one `WH_KEYBOARD_LL` hook for the failed combinations.
+It consumes only their exact key-down, repeats and key-up, then posts
+`WM_HOTKEY` to its own pump. Callbacks never run inside the hook. Extra
+modifiers and unrelated keys pass through. Hook lifetime and native
+registrations belong to the same pump thread and are cleaned up together.
+Do not edit NVIDIA settings or terminate its helper to resolve this conflict.
 
 ## Gallery data contract
 `scanner.scan()` returns a list of dicts:
